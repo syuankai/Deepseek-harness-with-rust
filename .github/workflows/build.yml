@@ -1,4 +1,4 @@
-name: Build Windows exe
+name: Build Windows exe and installer
 
 on:
   push:
@@ -24,13 +24,51 @@ jobs:
       - name: Build release exe
         run: cargo build --release --locked
 
-      - name: Upload exe as artifact
+      - name: Resolve Inno Setup compiler (ISCC)
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command ISCC -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($dir in @("${env:ProgramFiles(x86)}", "$env:ProgramFiles")) {
+              $candidate = Join-Path $dir "Inno Setup 6\ISCC.exe"
+              if (Test-Path $candidate) { return $candidate }
+            }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) is not available on this runner." }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build installer with Inno Setup
+        shell: pwsh
+        run: |
+          & $env:ISCC "installer\deepseek-harness-rust.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $setup = Get-ChildItem "installer\Output\*-Setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Installer output not found in installer\Output" }
+          "SETUP_EXE=$($setup.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: deepseek-harness-rust-windows
+          name: deepseek-harness-rust-exe
           path: target/release/deepseek-harness-rust.exe
+          if-no-files-found: error
 
-      - name: Attach exe to release (tags only)
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepseek-harness-rust-setup
+          path: installer/Output/*-Setup.exe
+          if-no-files-found: error
+
+      - name: Attach exe and installer to release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
@@ -40,5 +78,10 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
-          gh release upload $tag target/release/deepseek-harness-rust.exe --clobber
+          gh release upload $tag `
+            "target/release/deepseek-harness-rust.exe" `
+            "$env:SETUP_EXE" `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
