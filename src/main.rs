@@ -958,13 +958,17 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
 /// Dark theme tuned to sit next to the icon rail: deep panels,
 /// soft rounding, one blue accent.
 fn polished_visuals() -> egui::Visuals {
+    // Fluent dark: near-black layered surfaces, hairline strokes,
+    // one accent blue (#4CC2FF family), soft 8px rounding.
     let mut v = egui::Visuals::dark();
-    v.panel_fill = egui::Color32::from_rgb(30, 30, 36);
-    v.window_fill = egui::Color32::from_rgb(34, 34, 42);
-    v.faint_bg_color = egui::Color32::from_rgb(40, 40, 48);
-    v.extreme_bg_color = egui::Color32::from_rgb(22, 22, 27);
-    v.selection.bg_fill = egui::Color32::from_rgb(46, 92, 150);
-    v.hyperlink_color = egui::Color32::from_rgb(110, 180, 255);
+    v.panel_fill = egui::Color32::from_rgb(26, 26, 26);
+    v.window_fill = egui::Color32::from_rgb(32, 32, 32);
+    v.faint_bg_color = egui::Color32::from_rgb(43, 43, 43);
+    v.extreme_bg_color = egui::Color32::from_rgb(18, 18, 18);
+    v.selection.bg_fill = egui::Color32::from_rgb(38, 84, 124);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    let hairline = egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 58, 58));
     for widget in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -973,11 +977,104 @@ fn polished_visuals() -> egui::Visuals {
         &mut v.widgets.open,
     ] {
         widget.corner_radius = egui::CornerRadius::same(8);
+        widget.bg_stroke = hairline;
     }
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(48, 48, 58);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 72);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 110, 170);
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 58, 58);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(38, 84, 124);
+    v.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 230, 230));
     v
+}
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 194, 255);
+const SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(23, 23, 23);
+const ROW_SELECTED: egui::Color32 = egui::Color32::from_rgb(51, 51, 51);
+const ROW_HOVER: egui::Color32 = egui::Color32::from_rgb(41, 41, 41);
+
+/// Small rounded badge like the official HARNESS / 預覽版 tags.
+fn badge(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(38, 64, 92))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(10.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(170, 216, 255)),
+            );
+        });
+}
+
+/// Full-width navigation row (icon + label), Fluent reveal style:
+/// rounded fill on hover, stronger fill + accent bar when selected.
+fn nav_row(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    fallback: &str,
+    label: &str,
+    selected: bool,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
+    let hover_t = ui.ctx().animate_bool_responsive(
+        egui::Id::unique(("nav_hover", label)),
+        response.hovered() && !selected,
+    );
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 8.0, ROW_SELECTED);
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + 2.0, rect.center().y - 11.0),
+            egui::vec2(3.5, 22.0),
+        );
+        painter.rect_filled(bar, 2.0, ACCENT);
+    } else if hover_t > 0.01 {
+        let c = ROW_HOVER;
+        painter.rect_filled(
+            rect,
+            8.0,
+            egui::Color32::from_rgba_unmultiplied(
+                c.r(),
+                c.g(),
+                c.b(),
+                (hover_t * 255.0) as u8,
+            ),
+        );
+    }
+    let color = if selected {
+        egui::Color32::from_rgb(245, 245, 245)
+    } else {
+        egui::Color32::from_rgb(205, 205, 205)
+    };
+    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        painter.text(
+            egui::pos2(rect.min.x + 22.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::new(17.0, egui::FontFamily::Name("icons".into())),
+            color,
+        );
+    } else {
+        painter.text(
+            egui::pos2(rect.min.x + 22.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.min.x + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.5),
+        color,
+    );
+    response.clicked()
 }
 
 /// RichText in the Segoe icon font when available, else fallback text.
@@ -1016,65 +1113,51 @@ impl eframe::App for App {
         }
         self.poll_events(&ctx);
 
-        // ---- icon rail (activity bar) ----
-        egui::Panel::left("rail")
+        // Keyboard shortcuts: Ctrl+K search, Ctrl+N new chat, Ctrl+, settings.
+        let (ctrl_k, ctrl_n, ctrl_comma) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::K),
+                i.modifiers.command && i.key_pressed(egui::Key::N),
+                i.modifiers.command && i.key_pressed(egui::Key::Comma),
+            )
+        });
+        if ctrl_k {
+            self.sidebar_open = true;
+            self.config.sidebar_open = true;
+            self.focus_search = true;
+        }
+        if ctrl_n {
+            self.view = View::Chat;
+            self.new_chat();
+        }
+        if ctrl_comma {
+            self.view = View::Settings;
+        }
+
+        // ---- unified sidebar: wide official-style panel that
+        // collapses to the 60px icon rail, animated (Fluent motion) ----
+        let expand_t = ctx.animate_bool_responsive(
+            egui::Id::unique("sidebar_expand"),
+            self.sidebar_open,
+        );
+        let sidebar_width = egui::lerp(60.0..=284.0, expand_t);
+        egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_size(60.0)
+            .exact_size(sidebar_width)
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(24, 24, 28))
-                    .inner_margin(egui::Margin::symmetric(6, 10)),
+                    .fill(SIDEBAR_BG)
+                    .inner_margin(egui::Margin::symmetric(
+                        egui::lerp(6.0..=10.0, expand_t) as i8,
+                        12,
+                    )),
             )
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    for (view, icon, tip) in [
-                        (View::Chat, RailIcon::Chat, "對話"),
-                        (View::Plugins, RailIcon::Puzzle, "插件"),
-                        (View::Files, RailIcon::Folder, "檔案"),
-                        (View::Terminal, RailIcon::Terminal, "終端機"),
-                        (View::PluginUi, RailIcon::Monitor, "插件界面"),
-                    ] {
-                        if rail_button(ui, icon, self.view == view, tip) {
-                            if view == View::Chat && self.view == View::Chat {
-                                // Clicking chat again toggles the list panel.
-                                self.sidebar_open = !self.sidebar_open;
-                                self.config.sidebar_open = self.sidebar_open;
-                                self.config.save();
-                            } else {
-                                self.view = view;
-                                if view == View::Chat {
-                                    self.sidebar_open = true;
-                                }
-                            }
-                        }
-                        ui.add_space(6.0);
-                    }
-                });
-                // Settings + backend status pinned to the bottom.
-                let bottom = ui.available_height() - 96.0;
-                if bottom > 0.0 {
-                    ui.add_space(bottom);
+                if expand_t > 0.5 {
+                    self.sidebar_expanded(ui, &ctx);
+                } else {
+                    self.sidebar_collapsed(ui, &ctx);
                 }
-                ui.vertical_centered(|ui| {
-                    if rail_button(
-                        ui,
-                        RailIcon::Gear,
-                        self.view == View::Settings,
-                        "設定",
-                    ) {
-                        self.view = View::Settings;
-                    }
-                    ui.add_space(10.0);
-                    let dot = if self.backend_ready {
-                        egui::Color32::from_rgb(90, 200, 120)
-                    } else if self.backend_missing {
-                        egui::Color32::from_rgb(230, 90, 90)
-                    } else {
-                        egui::Color32::from_rgb(230, 190, 90)
-                    };
-                    ui.label(egui::RichText::new("●").color(dot))
-                        .on_hover_text(&self.status);
-                });
             });
 
         // ---- top bar ----
@@ -1103,103 +1186,6 @@ impl eframe::App for App {
                 });
             });
         });
-
-        // ---- conversation list panel (chat view) ----
-        if self.sidebar_open && self.view == View::Chat {
-            egui::Panel::left("sidebar")
-                .resizable(false)
-                .default_size(260.0)
-                .show(ui, |ui| {
-                    if ui
-                        .add_sized([ui.available_width(), 34.0], egui::Button::new("＋ 新對話"))
-                        .clicked()
-                    {
-                        self.view = View::Chat;
-                        self.new_chat();
-                    }
-                    ui.add_space(6.0);
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.conversation_search)
-                            .hint_text("搜尋對話… (Ctrl+K)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if self.focus_search {
-                        search.request_focus();
-                        self.focus_search = false;
-                    }
-                    ui.label(egui::RichText::new("對話").small().weak());
-
-                    // Merge local index (with titles) + backend session/list.
-                    let mut entries: Vec<(String, String, String)> = self
-                        .config
-                        .conversations
-                        .iter()
-                        .map(|c| (c.session_id.clone(), c.title.clone(), c.cwd.clone()))
-                        .collect();
-                    for (id, cwd) in &self.backend_sessions {
-                        if !entries.iter().any(|(e, _, _)| e == id) {
-                            entries.push((id.clone(), "未命名對話".to_owned(), cwd.clone()));
-                        }
-                    }
-                    if let Some(current) = &self.current_session {
-                        if !entries.iter().any(|(e, _, _)| e == current) {
-                            entries.insert(
-                                0,
-                                (current.clone(), "新對話".to_owned(), self.workspace()),
-                            );
-                        }
-                    }
-
-                    let query = self.conversation_search.trim().to_lowercase();
-                    if !query.is_empty() {
-                        entries.retain(|(_, title, cwd)| {
-                            title.to_lowercase().contains(&query)
-                                || cwd.to_lowercase().contains(&query)
-                        });
-                    }
-                    let mut switch: Option<(String, String)> = None;
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 60.0).max(60.0))
-                        .show(ui, |ui| {
-                            for (id, title, cwd) in &entries {
-                                let selected =
-                                    self.current_session.as_deref() == Some(id.as_str());
-                                let label: String = title.chars().take(28).collect();
-                                if ui
-                                    .selectable_label(selected, label)
-                                    .on_hover_text(cwd)
-                                    .clicked()
-                                {
-                                    switch = Some((id.clone(), cwd.clone()));
-                                }
-                            }
-                            if entries.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(if query.is_empty() {
-                                        "還沒有對話"
-                                    } else {
-                                        "沒有符合的對話"
-                                    })
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                        });
-                    if let Some((id, cwd)) = switch {
-                        self.switch_conversation(&id, &cwd);
-                    }
-
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(match &self.backend_path {
-                            Some(p) => format!("後端：{}", p.display()),
-                            None => "後端：未連接".to_owned(),
-                        })
-                        .small()
-                        .weak(),
-                    );
-                });
-        }
 
         // ---- main area ----
         egui::CentralPanel::default().show(ui, |ui| match self.view {
@@ -1272,6 +1258,363 @@ impl eframe::App for App {
 }
 
 impl App {
+
+    fn workspace_name(&self) -> String {
+        let ws = self.workspace();
+        PathBuf::from(&ws)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(ws)
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.config.sidebar_open = self.sidebar_open;
+        self.config.save();
+    }
+
+    fn backend_dot(&self) -> egui::Color32 {
+        if self.backend_ready {
+            egui::Color32::from_rgb(108, 203, 95)
+        } else if self.backend_missing {
+            egui::Color32::from_rgb(255, 107, 107)
+        } else {
+            egui::Color32::from_rgb(252, 210, 86)
+        }
+    }
+
+    /// Collapsed 60px icon rail (the previous activity bar).
+    fn sidebar_collapsed(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            if ui
+                .button(icon_text("\u{E700}", "☰"))
+                .on_hover_text("展開側邊欄")
+                .clicked()
+            {
+                self.toggle_sidebar();
+            }
+            ui.add_space(10.0);
+            for (view, icon, tip) in [
+                (View::Chat, RailIcon::Chat, "對話"),
+                (View::Plugins, RailIcon::Puzzle, "插件"),
+                (View::Files, RailIcon::Folder, "檔案"),
+                (View::Terminal, RailIcon::Terminal, "終端機"),
+                (View::PluginUi, RailIcon::Monitor, "插件界面"),
+            ] {
+                if rail_button(ui, icon, self.view == view, tip) {
+                    self.view = view;
+                }
+                ui.add_space(6.0);
+            }
+        });
+        let bottom = ui.available_height() - 96.0;
+        if bottom > 0.0 {
+            ui.add_space(bottom);
+        }
+        ui.vertical_centered(|ui| {
+            if rail_button(ui, RailIcon::Gear, self.view == View::Settings, "設定") {
+                self.view = View::Settings;
+            }
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("●").color(self.backend_dot()))
+                .on_hover_text(&self.status);
+        });
+    }
+
+    /// Expanded official-style wide sidebar.
+    fn sidebar_expanded(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Header: nav toggle + logo + badge.
+        ui.horizontal(|ui| {
+            if ui
+                .button(icon_text("\u{E700}", "☰"))
+                .on_hover_text("收合側邊欄")
+                .clicked()
+            {
+                self.toggle_sidebar();
+            }
+            ui.label(
+                egui::RichText::new("deepseek")
+                    .size(19.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            badge(ui, "HARNESS");
+        });
+        ui.add_space(14.0);
+
+        // Full-width new conversation button.
+        if ui
+            .add_sized(
+                [ui.available_width(), 40.0],
+                egui::Button::new(
+                    egui::RichText::new("＋  新對話").size(15.0),
+                )
+                .corner_radius(10.0)
+                .fill(egui::Color32::from_rgb(58, 58, 58)),
+            )
+            .clicked()
+        {
+            self.view = View::Chat;
+            self.new_chat();
+        }
+        ui.add_space(16.0);
+
+        // Navigation rows.
+        for (view, glyph, fallback, label) in [
+            (View::Chat, "\u{E8F2}", "對", "對話"),
+            (View::Plugins, "\u{EA86}", "插", "插件"),
+            (View::Files, "\u{E8B7}", "檔", "檔案"),
+            (View::Terminal, "\u{E756}", "終", "終端機"),
+            (View::PluginUi, "\u{E7F4}", "界", "插件界面"),
+            (View::Settings, "\u{E713}", "設", "設定"),
+        ] {
+            if nav_row(ui, glyph, fallback, label, self.view == view) {
+                self.view = view;
+            }
+            ui.add_space(2.0);
+        }
+
+        ui.add_space(18.0);
+        ui.label(
+            egui::RichText::new("工作區")
+                .size(13.0)
+                .color(egui::Color32::from_rgb(160, 160, 160)),
+        );
+        ui.add_space(6.0);
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.conversation_search)
+                .hint_text("搜尋對話… (Ctrl+K)")
+                .desired_width(f32::INFINITY),
+        );
+        if self.focus_search {
+            search.request_focus();
+            self.focus_search = false;
+        }
+        ui.add_space(8.0);
+
+        // Workspace folder row: click to pick a different folder.
+        let ws_name = self.workspace_name();
+        let ws_path = self.workspace();
+        if nav_row(ui, "\u{E8B7}", "檔", &ws_name, false) {
+            self.pick_workspace(ctx);
+        }
+        ui.label(
+            egui::RichText::new(&ws_path)
+                .size(11.0)
+                .color(egui::Color32::from_rgb(130, 130, 130)),
+        )
+        .on_hover_text(&ws_path);
+        ui.add_space(8.0);
+
+        // Conversation list (local titled index + backend session/list).
+        let mut entries: Vec<(String, String, String)> = self
+            .config
+            .conversations
+            .iter()
+            .map(|c| (c.session_id.clone(), c.title.clone(), c.cwd.clone()))
+            .collect();
+        for (id, cwd) in &self.backend_sessions {
+            if !entries.iter().any(|(e, _, _)| e == id) {
+                entries.push((id.clone(), "未命名對話".to_owned(), cwd.clone()));
+            }
+        }
+        if let Some(current) = &self.current_session {
+            if !entries.iter().any(|(e, _, _)| e == current) {
+                entries.insert(
+                    0,
+                    (current.clone(), "新對話".to_owned(), self.workspace()),
+                );
+            }
+        }
+        let query = self.conversation_search.trim().to_lowercase();
+        if !query.is_empty() {
+            entries.retain(|(_, title, cwd)| {
+                title.to_lowercase().contains(&query)
+                    || cwd.to_lowercase().contains(&query)
+            });
+        }
+        let mut switch: Option<(String, String)> = None;
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - 56.0).max(60.0))
+            .show(ui, |ui| {
+                for (id, title, cwd) in &entries {
+                    let selected = self.current_session.as_deref() == Some(id.as_str())
+                        && self.view == View::Chat;
+                    let label: String = title.chars().take(26).collect();
+                    // Conversation rows: no icon, indented like the official list.
+                    let width = ui.available_width();
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(width, 36.0),
+                        egui::Sense::click(),
+                    );
+                    let painter = ui.painter();
+                    if selected {
+                        painter.rect_filled(rect, 8.0, ROW_SELECTED);
+                    } else if response.hovered() {
+                        painter.rect_filled(rect, 8.0, ROW_HOVER);
+                    }
+                    painter.text(
+                        egui::pos2(rect.min.x + 16.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &label,
+                        egui::FontId::proportional(14.0),
+                        if selected {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(200, 200, 200)
+                        },
+                    );
+                    if response.on_hover_text(cwd).clicked() {
+                        switch = Some((id.clone(), cwd.clone()));
+                    }
+                    ui.add_space(2.0);
+                }
+                if entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new(if query.is_empty() {
+                            "還沒有對話"
+                        } else {
+                            "沒有符合的對話"
+                        })
+                        .small()
+                        .weak(),
+                    );
+                }
+            });
+        if let Some((id, cwd)) = switch {
+            self.view = View::Chat;
+            self.switch_conversation(&id, &cwd);
+        }
+
+        // Footer: backend status.
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("●").color(self.backend_dot()));
+            ui.label(
+                egui::RichText::new(&self.status)
+                    .small()
+                    .color(egui::Color32::from_rgb(170, 170, 170)),
+            );
+        });
+    }
+
+    /// The composer box, shared by the centered empty state and the
+    /// bottom-pinned conversation state.
+    fn composer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(43, 43, 43))
+            .corner_radius(20.0)
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(66, 66, 66),
+            ))
+            .show(ui, |ui| {
+                if !self.attachments.is_empty() {
+                    let mut remove: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, att) in self.attachments.iter().enumerate() {
+                            // E91B Photo / E7C3 Page; plain text fallback.
+                            ui.label(icon_text(
+                                if att.is_image { "\u{E91B}" } else { "\u{E7C3}" },
+                                if att.is_image { "[圖]" } else { "[檔]" },
+                            ));
+                            ui.label(egui::RichText::new(&att.name).small());
+                            if ui
+                                .small_button(icon_text("\u{E711}", "✕"))
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(i) = remove {
+                        self.attachments.remove(i);
+                    }
+                    ui.add_space(4.0);
+                }
+
+                let edit = egui::TextEdit::multiline(&mut self.input)
+                    .hint_text(
+                        "描述你想要構建的內容…（Enter 送出，Shift+Enter 換行）",
+                    )
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .frame(egui::Frame::NONE);
+                let response = ui.add(edit);
+                let enter_send = response.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                    });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    // Circular + button.
+                    if ui
+                        .add(
+                            egui::Button::new(icon_text("\u{E710}", "＋"))
+                                .corner_radius(17.0)
+                                .min_size(egui::vec2(34.0, 34.0))
+                                .fill(egui::Color32::from_rgb(58, 58, 58)),
+                        )
+                        .on_hover_text("加入檔案")
+                        .clicked()
+                    {
+                        self.pick_files(ctx);
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if self.prompt_in_flight.is_some() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            icon_text("\u{E71A}", "■")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .corner_radius(17.0)
+                                        .min_size(egui::vec2(34.0, 34.0))
+                                        .fill(egui::Color32::from_rgb(150, 60, 60)),
+                                    )
+                                    .on_hover_text("停止")
+                                    .clicked()
+                                {
+                                    if let (Some(client), Some(sid)) =
+                                        (&self.client, &self.current_session)
+                                    {
+                                        client.cancel(sid);
+                                    }
+                                }
+                            } else {
+                                let can_send = self.backend_ready
+                                    && self.current_session.is_some();
+                                // Blue circular send button.
+                                if ui
+                                    .add_enabled(
+                                        can_send,
+                                        egui::Button::new(
+                                            icon_text("\u{E724}", "↑")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .corner_radius(17.0)
+                                        .min_size(egui::vec2(34.0, 34.0))
+                                        .fill(egui::Color32::from_rgb(38, 110, 190)),
+                                    )
+                                    .on_hover_text("送出")
+                                    .clicked()
+                                    || (enter_send && can_send)
+                                {
+                                    self.send_prompt();
+                                }
+                            }
+                            self.model_picker(ui);
+                        },
+                    );
+                });
+            });
+    }
+
     fn chat_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.backend_missing {
             ui.vertical_centered(|ui| {
@@ -1296,88 +1639,86 @@ impl App {
             return;
         }
 
-        // Composer pinned to the bottom, Codex-style rounded box.
-        egui::Panel::bottom("composer").show(ui, |ui| {
+        // Empty state, official style: big title + badge, composer
+        // centered below it (not pinned to the bottom).
+        if self.messages.is_empty() && self.prompt_in_flight.is_none() {
             let width = ui.available_width().min(820.0);
+            let margin = ((ui.available_width() - width) / 2.0).max(0.0);
+            ui.add_space((ui.available_height() * 0.26).max(40.0));
             ui.horizontal(|ui| {
-                let margin = (ui.available_width() - width) / 2.0;
-                ui.add_space(margin.max(0.0));
+                ui.add_space(margin);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    egui::Frame::new()
-                        .fill(ui.visuals().faint_bg_color)
-                        .corner_radius(16.0)
-                        .inner_margin(10.0)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .show(ui, |ui| {
-                            if !self.attachments.is_empty() {
-                                let mut remove: Option<usize> = None;
-                                ui.horizontal_wrapped(|ui| {
-                                    for (i, att) in self.attachments.iter().enumerate() {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {}",
-                                                if att.is_image { "🖼" } else { "📄" },
-                                                att.name
-                                            ))
-                                            .small(),
-                                        );
-                                        if ui.small_button("✕").clicked() {
-                                            remove = Some(i);
-                                        }
-                                    }
-                                });
-                                if let Some(i) = remove {
-                                    self.attachments.remove(i);
-                                }
-                            }
-
-                            let edit = egui::TextEdit::multiline(&mut self.input)
-                                .hint_text("問點什麼…（Enter 送出，Shift+Enter 換行）")
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE);
-                            let response = ui.add(edit);
-                            let enter_send = response.has_focus()
-                                && ui.input(|i| {
-                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                                });
-
-                            ui.horizontal(|ui| {
-                                if ui.button(icon_text("\u{E710}", "＋")).on_hover_text("加入檔案").clicked() {
-                                    self.pick_files(ctx);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if self.prompt_in_flight.is_some() {
-                                            if ui.button(icon_text("\u{E71A}", "■ 停止")).on_hover_text("停止").clicked() {
-                                                if let (Some(client), Some(sid)) =
-                                                    (&self.client, &self.current_session)
-                                                {
-                                                    client.cancel(sid);
-                                                }
-                                            }
-                                        } else {
-                                            let can_send = self.backend_ready
-                                                && self.current_session.is_some();
-                                            if ui
-                                                .add_enabled(can_send, egui::Button::new(icon_text("\u{E724}", "↑")))
-                                                .on_hover_text("送出")
-                                                .clicked()
-                                                || (enter_send && can_send)
-                                            {
-                                                self.send_prompt();
-                                            }
-                                        }
-                                        self.model_picker(ui);
-                                    },
-                                );
-                            });
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("探索未至之境")
+                                    .size(32.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            );
+                            badge(ui, "預覽版");
                         });
+                    });
+                    ui.add_space(26.0);
+                    // Workspace selector + current model, above the box.
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{} ▾", self.workspace_name()))
+                            .on_hover_text("選擇工作區資料夾")
+                            .clicked()
+                        {
+                            self.pick_workspace(ctx);
+                        }
+                        let model = self.current_options().current_model_name;
+                        if !model.is_empty() {
+                            ui.label(
+                                egui::RichText::new(model)
+                                    .color(egui::Color32::from_rgb(180, 180, 180)),
+                            );
+                        }
+                    });
+                    ui.add_space(8.0);
+                    self.composer_ui(ui, ctx);
+                    ui.add_space(18.0);
+                    let mut suggestion: Option<&str> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for text in [
+                            "解釋這個專案的結構",
+                            "幫我找最近改過的檔案",
+                            "寫一個小工具",
+                            "檢查有什麼可以優化的",
+                        ] {
+                            if ui
+                                .add(egui::Button::new(text).corner_radius(16.0))
+                                .clicked()
+                            {
+                                suggestion = Some(text);
+                            }
+                        }
+                    });
+                    if let Some(text) = suggestion {
+                        self.input = text.to_owned();
+                    }
                 });
             });
-        });
+            return;
+        }
+
+        // Conversation state: composer pinned to the bottom.
+        egui::Panel::bottom("composer")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
+            .show(ui, |ui| {
+                let width = ui.available_width().min(820.0);
+                let margin = ((ui.available_width() - width) / 2.0).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(margin);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        self.composer_ui(ui, ctx);
+                    });
+                });
+            });
 
         // Messages, centered column.
         egui::ScrollArea::vertical()
@@ -1385,51 +1726,12 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = ui.available_width().min(820.0);
-                let margin = (ui.available_width() - width) / 2.0;
+                let margin = ((ui.available_width() - width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(margin.max(0.0));
+                    ui.add_space(margin);
                     ui.vertical(|ui| {
                         ui.set_width(width);
-                        if self.messages.is_empty() {
-                            ui.add_space(90.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("有什麼可以幫忙的？")
-                                        .size(28.0)
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "訊息會送到本機的 DeepSeek Harness 後端執行。",
-                                    )
-                                    .weak(),
-                                );
-                                ui.add_space(22.0);
-                                let mut suggestion: Option<&str> = None;
-                                ui.horizontal(|ui| {
-                                    for text in [
-                                        "解釋這個專案的結構",
-                                        "幫我找最近改過的檔案",
-                                        "寫一個小工具",
-                                        "檢查有什麼可以優化的",
-                                    ] {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(text)
-                                                    .corner_radius(16.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            suggestion = Some(text);
-                                        }
-                                    }
-                                });
-                                if let Some(text) = suggestion {
-                                    self.input = text.to_owned();
-                                }
-                            });
-                        }
+                        ui.add_space(14.0);
                         let start = self
                             .messages
                             .len()
@@ -1445,7 +1747,7 @@ impl App {
                         }
                         for (i, msg) in self.messages.iter().enumerate().skip(start) {
                             self.message_ui(ui, i, msg);
-                            ui.add_space(12.0);
+                            ui.add_space(16.0);
                         }
                         if self.prompt_in_flight.is_some() {
                             ui.horizontal(|ui| {
@@ -1492,13 +1794,13 @@ impl App {
                 };
                 if msg.tool_detail.is_empty() {
                     ui.label(
-                        egui::RichText::new(format!("🔧 {} {icon}", msg.text))
+                        egui::RichText::new(format!("{} {icon}", msg.text))
                             .small()
                             .weak(),
                     );
                 } else {
                     egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("🔧 {} {icon}", msg.text))
+                        egui::RichText::new(format!("{} {icon}", msg.text))
                             .small()
                             .weak(),
                     )

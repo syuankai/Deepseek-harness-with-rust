@@ -12,7 +12,7 @@
 - 對話走 `session/prompt`，工具呼叫、思考過程、context 用量都來自後端的 `session/update`
 - 工具許可走後端的 `session/request_permission`，在介面裡按允許/拒絕
 
-## v0.4.2 功能
+## v0.5.0 功能
 
 - Codex 風介面：最左側漢堡選單開關側邊欄，切換對話 / 設定
 - 對話框左側 `＋` 加入檔案（圖片以 ACP image content 送出，其他檔案給後端 `resource_link`）
@@ -46,7 +46,7 @@
 ## 使用
 
 1. 先裝官方 [DeepSeek Harness](https://deepseek.com/en/harness)，並在裡面設定好模型 / API key
-2. 安裝本程式（`DeepseekHarnessRust-0.4.2-Setup.exe`），安裝程式會偵測後端位置
+2. 安裝本程式（`DeepseekHarnessRust-0.5.0-Setup.exe`），安裝程式會偵測後端位置
 3. 開啟後自動連接後端；模型清單就是你在官方 Harness 啟用的那些
 
 後端偵測順序：安裝程式記錄的路徑 → 設定頁手動指定 →
