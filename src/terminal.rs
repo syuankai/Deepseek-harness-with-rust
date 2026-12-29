@@ -1,10 +1,19 @@
 //! A real (pipe-based) terminal panel.
 //!
 //! This spawns an actual shell process — PowerShell on Windows
-//! (`powershell.exe -NoLogo`), falling back to `cmd.exe`; `$SHELL` or
-//! `/bin/sh` elsewhere — and wires its stdin/stdout/stderr to the UI.
-//! Commands really run; output is the process's real output with ANSI
-//! escape sequences stripped.
+//! (`powershell.exe -NoLogo -NoProfile -Command -`), falling back to
+//! `cmd.exe /Q`; `$SHELL` or `/bin/sh` elsewhere — and wires its
+//! stdin/stdout/stderr to the UI. Commands really run; output is the
+//! process's real output with ANSI escape sequences stripped and
+//! non-UTF-8 bytes decoded lossily (so a legacy-codepage shell cannot
+//! kill the reader thread).
+//!
+//! The `-Command -` matters: per Microsoft's `about_PowerShell_exe`,
+//! with `-Command -` the command text is read from redirected stdin
+//! and "parsed and executed one statement at a time, as though they
+//! were typed at the PowerShell command prompt". Without it, a
+//! long-lived piped stdin is not executed line-by-line (input sits in
+//! the pipe until EOF), so commands appear to do nothing.
 //!
 //! Honest limitations: this is **not** a PTY/ConPTY. There is no terminal
 //! size negotiation, no raw-mode input, and no real SIGINT delivery to a
@@ -75,10 +84,25 @@ impl Terminal {
         self.cwd = cwd;
         self.exit_status = None;
         match spawn_shell(&self.cwd) {
-            Ok((mut child, shell_name, prompt)) => {
+            Ok((mut child, shell_name, prompt, init_line)) => {
                 self.shell_name = shell_name;
                 self.prompt = prompt;
                 self.stdin = child.stdin.take();
+                // Silent startup line (e.g. UTF-8 console encoding for
+                // PowerShell): written straight to the pipe, never
+                // echoed by the UI, and chosen to produce no output.
+                // Writing before the shell is ready is fine — the pipe
+                // buffers it. A failure here is still reported.
+                let mut init_failure = None;
+                if let Some(init) = init_line {
+                    if let Some(stdin) = &mut self.stdin {
+                        if let Err(e) =
+                            writeln!(stdin, "{init}").and_then(|()| stdin.flush())
+                        {
+                            init_failure = Some(format!("[初始化送出失敗：{e}]"));
+                        }
+                    }
+                }
                 let (tx, rx) = channel::<String>();
                 if let Some(stdout) = child.stdout.take() {
                     spawn_reader(stdout, tx.clone(), ctx.clone());
@@ -93,6 +117,9 @@ impl Terminal {
                     self.shell_name,
                     self.cwd.display()
                 ));
+                if let Some(msg) = init_failure {
+                    self.push_line(msg);
+                }
             }
             Err(e) => {
                 self.exit_status = Some(format!("無法啟動 shell：{e}"));
@@ -140,9 +167,19 @@ impl Terminal {
 
     fn submit(&mut self, line: &str) {
         self.push_line(format!("{} {line}", self.prompt));
-        if let Some(stdin) = &mut self.stdin {
-            let _ = writeln!(stdin, "{line}");
-            let _ = stdin.flush();
+        // Never swallow write errors: a broken pipe / dead shell must
+        // be visible in the output, not look like "command ignored".
+        let failure = match &mut self.stdin {
+            Some(stdin) => writeln!(stdin, "{line}")
+                .and_then(|()| stdin.flush())
+                .err()
+                .map(|e| format!("[送出失敗：{e}（shell 可能已結束，可用 Ctrl+C 按鈕重啟）]")),
+            None => Some(
+                "[送出失敗：shell 已結束，請按「重新啟動」或 Ctrl+C 按鈕重啟]".to_owned(),
+            ),
+        };
+        if let Some(msg) = failure {
+            self.push_line(msg);
         }
     }
 
@@ -232,9 +269,17 @@ impl Terminal {
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&self.prompt).monospace().strong());
+            // Reserve room for the 送出 button: desired_width(INFINITY)
+            // makes the edit take the whole row and pushes the button
+            // off-screen, leaving no clickable submit path.
+            let button_reserve = 72.0;
+            let edit_width = (ui.available_width()
+                - button_reserve
+                - ui.spacing().item_spacing.x)
+                .max(80.0);
             let edit = egui::TextEdit::singleline(&mut self.input)
                 .hint_text("輸入指令，Enter 送出（↑/↓ 歷史）")
-                .desired_width(f32::INFINITY)
+                .desired_width(edit_width)
                 .font(egui::TextStyle::Monospace);
             let response = ui.add(edit);
 
@@ -247,7 +292,11 @@ impl Terminal {
                 }
             }
 
-            let enter = response.has_focus()
+            // A singleline TextEdit surrenders focus on Enter, so by
+            // the time we check, has_focus() is already false that
+            // frame; egui's idiom is lost_focus() && Enter. Accept
+            // either so Enter works regardless.
+            let enter = (response.lost_focus() || response.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if enter || ui.button("送出").clicked() {
                 let line = std::mem::take(&mut self.input);
@@ -262,6 +311,7 @@ impl Terminal {
                 }
                 self.history_idx = None;
                 self.submit(&line);
+                // Keep typing after either Enter or the 送出 button.
                 response.request_focus();
             }
         });
@@ -307,21 +357,34 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
-        for line in BufReader::new(reader).lines() {
-            match line {
-                Ok(raw) => {
-                    // Progress output often rewrites via \r; keep the
-                    // final segment, then strip ANSI escapes.
-                    let segment = raw.rsplit('\r').next().unwrap_or_default();
-                    if tx.send(strip_ansi(segment)).is_err() {
+        let mut reader = BufReader::new(reader);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(decode_line(&buf)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
                 }
-                Err(_) => break,
             }
         }
     });
+}
+
+/// Decode one raw output line. Lossy UTF-8 on purpose: a shell still
+/// emitting a legacy codepage (e.g. Big5/cp950) must show replacement
+/// characters, not kill the reader thread the way `BufRead::lines`
+/// (strict UTF-8) would — that failure looks exactly like "commands
+/// do nothing". Progress output often rewrites via `\r`; keep only
+/// the final segment, then strip ANSI escapes.
+fn decode_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_end_matches(['\r', '\n']);
+    let segment = text.rsplit('\r').next().unwrap_or_default();
+    strip_ansi(segment)
 }
 
 /// Remove ANSI/VT escape sequences (CSI, OSC, and single-char escapes).
@@ -378,21 +441,52 @@ fn base_command(program: &str, cwd: &Path) -> Command {
     cmd
 }
 
-/// Returns (child, display name, prompt label).
-fn spawn_shell(cwd: &Path) -> std::io::Result<(Child, String, String)> {
+/// Silent PowerShell startup line: UTF-8 in/out so Chinese commands
+/// and output are not mangled by the legacy console codepage
+/// (cp950 on zh-TW). Assignments produce no output; the try/catch
+/// guards keep a no-console process (CREATE_NO_WINDOW) from printing
+/// an error if a setter refuses. `$OutputEncoding` additionally
+/// governs what PowerShell pipes into native executables.
+#[cfg(windows)]
+const POWERSHELL_INIT: &str = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}; \
+     try { [Console]::InputEncoding=[System.Text.Encoding]::UTF8 } catch {}; \
+     $OutputEncoding=[System.Text.Encoding]::UTF8";
+
+/// Returns (child, display name, prompt label, silent init line).
+fn spawn_shell(
+    cwd: &Path,
+) -> std::io::Result<(Child, String, String, Option<&'static str>)> {
     #[cfg(windows)]
     {
         // PowerShell first; only fall back to cmd if it can't start.
+        // -Command - : read commands from redirected stdin and execute
+        // them one statement at a time (about_PowerShell_exe). Without
+        // it, piped stdin is not executed line-by-line and commands
+        // appear to do nothing until EOF. -NoProfile keeps startup
+        // deterministic (a broken/slow profile can't wedge the panel).
         let mut ps = base_command("powershell.exe", cwd);
-        ps.arg("-NoLogo");
+        ps.args(["-NoLogo", "-NoProfile", "-Command", "-"]);
         match ps.spawn() {
-            Ok(child) => return Ok((child, "PowerShell".to_owned(), "PS>".to_owned())),
+            Ok(child) => {
+                return Ok((
+                    child,
+                    "PowerShell".to_owned(),
+                    "PS>".to_owned(),
+                    Some(POWERSHELL_INIT),
+                ))
+            }
             Err(_) => {
                 let mut cmd = base_command("cmd.exe", cwd);
                 // /Q: don't echo commands back (the UI already echoes).
+                // cmd executes piped stdin line-by-line as-is. No
+                // `chcp 65001` init: under CREATE_NO_WINDOW there is
+                // no console for it to retarget, so it would at best
+                // do nothing and at worst print an error into the
+                // output; the lossy decoder covers its legacy-codepage
+                // output instead. This path is only a fallback anyway.
                 cmd.arg("/Q");
                 let child = cmd.spawn()?;
-                return Ok((child, "cmd".to_owned(), ">".to_owned()));
+                return Ok((child, "cmd".to_owned(), ">".to_owned(), None));
             }
         }
     }
@@ -407,7 +501,7 @@ fn spawn_shell(cwd: &Path) -> std::io::Result<(Child, String, String)> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| shell.clone());
         let child = base_command(&shell, cwd).spawn()?;
-        Ok((child, name, "$".to_owned()))
+        Ok((child, name, "$".to_owned(), None))
     }
 }
 
@@ -421,6 +515,33 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
         assert_eq!(strip_ansi("plain"), "plain");
         assert_eq!(strip_ansi("中文\u{1b}[1m粗體\u{1b}[0m"), "中文粗體");
+    }
+
+    /// Submitting with no live shell must surface an error line in
+    /// the output instead of silently swallowing the command.
+    #[test]
+    fn submit_without_shell_reports_error() {
+        let mut term = Terminal::new();
+        assert!(term.stdin.is_none());
+        term.submit("echo hi");
+        assert!(
+            term.output_lines.iter().any(|l| l.contains("送出失敗")),
+            "no error line reported: {:?}",
+            term.output_lines
+        );
+    }
+
+    #[test]
+    fn decode_line_is_lossy_and_strips_cr_and_ansi() {
+        // Big5 bytes for 中文 are invalid UTF-8: must decode lossily,
+        // not error out and kill the reader.
+        let big5 = [0xA4, 0xA4, 0xA4, 0xE5, b'\r', b'\n'];
+        let decoded = decode_line(&big5);
+        assert!(decoded.contains('\u{fffd}'), "got {decoded:?}");
+        assert_eq!(decode_line("progress\rdone\r\n".as_bytes()), "done");
+        assert_eq!(decode_line("\u{1b}[32mok\u{1b}[0m\n".as_bytes()), "ok");
+        assert_eq!(decode_line("中文\n".as_bytes()), "中文");
+        assert_eq!(decode_line(b"\r\n"), "");
     }
 
     /// Real pipe test: spawn the platform shell, run echo, see its output.

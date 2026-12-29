@@ -4,15 +4,15 @@
 //! `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-web-app` +
 //! `@deepseek-ai/dsh-acp-app` (verified against dsh 0.4.0-rc.1):
 //! ACP over stdio for this native UI, and the official Web UI over HTTP
-//! for plugin custom interfaces. Plugins installed into this profile are
-//! therefore the same plugins the agent loads and the same ones whose
-//! client bundles the official Web Client renders — no split-brain
-//! between an "acp" profile and a "web" profile.
+//! (its URL is shown in Settings → Backend and opens in the user's
+//! browser; this app embeds no webview). Plugins installed into this
+//! profile are therefore the same plugins the agent loads — no
+//! split-brain between an "acp" profile and a "web" profile.
 //!
 //! The profile lives at `$DSH_HOME/profiles/rust` (default `~/.dsh`).
 //! We create it only when missing; `cordis.patch.yml` is rewritten on
 //! each launch to pin a free localhost port and disable the backend's
-//! own browser handoff (we open plugin UI windows ourselves).
+//! own browser handoff (the URL is surfaced in Settings instead).
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -78,10 +78,10 @@ pub fn ensure_profile() -> Result<u16, String> {
         .unwrap_or(3197);
 
     // Row overrides replace the whole config, so restate every key.
-    // openBrowser: false — plugin UI windows are opened by this app.
+    // openBrowser: false — the URL is shown in Settings → Backend.
     let patch = format!(
         "# Managed by deepseek-harness-rust: pins the official Web UI port\n\
-         # for plugin custom interfaces and disables browser handoff.\n\
+         # (shown in Settings) and disables browser handoff.\n\
          - id: web-runtime\n\
          \x20 config:\n\
          \x20   openBrowser: false\n\

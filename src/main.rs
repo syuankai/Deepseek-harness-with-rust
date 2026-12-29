@@ -20,7 +20,6 @@ mod acp;
 mod config;
 mod detect;
 mod files;
-mod plugin_ui;
 mod plugins;
 mod profile;
 mod terminal;
@@ -36,6 +35,32 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 const INSTALL_URL: &str = "https://deepseek.com/en/harness";
 /// Cap rendered history; older messages stay in the backend session log.
 const MAX_RENDERED_MESSAGES: usize = 200;
+
+// ---- Fluent 2 design tokens ----
+// Corner-radius ladder (Microsoft Fluent 2): small controls 4,
+// buttons/cards/inputs 8, menus/popovers 12, modals/composer 16,
+// pills fully round (egui clamps the radius to half the rect size).
+const RADIUS_S: f32 = 4.0;
+const RADIUS_M: f32 = 8.0;
+const RADIUS_L: f32 = 12.0;
+const RADIUS_XL: f32 = 16.0;
+const RADIUS_PILL: f32 = 100.0;
+// Spacing scale (4px grid).
+const SPACE_XS: f32 = 4.0;
+const SPACE_S: f32 = 8.0;
+const SPACE_M: f32 = 12.0;
+const SPACE_L: f32 = 16.0;
+const SPACE_XL: f32 = 24.0;
+// Motion: Fluent transitions run 100-300ms ease-out. Hover is the
+// fastest, sidebar/modal/menu moves sit in the 200-250ms band.
+const ANIM_PRESS: f32 = 0.10;
+const ANIM_FAST: f32 = 0.15;
+const ANIM_NORMAL: f32 = 0.20;
+const ANIM_SLOW: f32 = 0.25;
+
+/// Delay before the single automatic backend retry/restart, so a
+/// just-exited backend process has time to fully release its ports.
+const AUTO_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 #[derive(Clone, PartialEq)]
 enum MsgKind {
@@ -303,6 +328,10 @@ enum AppEvent {
     BackendVersion(String),
     BackendSpawned(AcpClient, PathBuf),
     BackendSpawnFailed(String),
+    /// The delayed automatic retry fired; carries the token it was
+    /// scheduled with so a manual reconnect in the meantime (which
+    /// bumps the token) cancels it instead of double-spawning.
+    AutoRetryBackend(u64),
     FilesPicked(Vec<PathBuf>),
     WorkspacePicked(PathBuf),
     UpdateChecked(Result<UpdateInfo, String>),
@@ -334,7 +363,6 @@ enum View {
     Plugins,
     Files,
     Terminal,
-    PluginUi,
 }
 
 struct PermissionPrompt {
@@ -352,6 +380,23 @@ struct App {
     backend_missing: bool,
     client: Option<AcpClient>,
     backend_ready: bool,
+    /// Backend process exited (Disconnected) and has not been
+    /// replaced yet; drives the manual "重新連接後端" entry points.
+    backend_disconnected: bool,
+    /// Automatic retry/restart attempts since the last successful
+    /// Ready or manual reconnect. Capped at 1 so a backend that
+    /// keeps failing cannot loop forever.
+    auto_restart_attempts: u32,
+    /// A delayed automatic retry is scheduled and not yet fired.
+    auto_retry_pending: bool,
+    /// Bumped on every manual reconnect / new schedule; a pending
+    /// AutoRetryBackend whose token no longer matches is dropped.
+    retry_token: u64,
+    /// Disconnected events still expected from backend processes we
+    /// deliberately replaced (manual reconnect while one was live:
+    /// dropping its stdin makes it exit and report Disconnected,
+    /// which must not be mistaken for the new backend dying).
+    stale_disconnects_expected: u32,
     image_prompts: bool,
     app_events: Receiver<AppEvent>,
     app_tx: Sender<AppEvent>,
@@ -359,6 +404,15 @@ struct App {
     backend_tx: Sender<BackendEvent>,
 
     view: View,
+    /// Page-switch fade: prev_view detects the switch, the target
+    /// bool flips so animate_bool replays 0->1 (see fade_toggle).
+    prev_view: View,
+    view_fade_target: bool,
+    /// Empty-state title fade, same toggle trick; primed on the
+    /// first frame so the startup appearance also animates.
+    empty_fade_target: bool,
+    empty_fade_primed: bool,
+    empty_fade_t: f32,
     sidebar_open: bool,
     messages: Vec<Message>,
     input: String,
@@ -386,7 +440,6 @@ struct App {
     model_search: String,
     refreshing_options: bool,
     empty_title: String,
-    plugin_ui_page: plugin_ui::PluginUiPage,
     plugin_page: plugins::PluginPage,
     file_browser: Option<files::FileBrowser>,
     terminal: terminal::Terminal,
@@ -416,12 +469,22 @@ impl App {
             backend_missing: false,
             client: None,
             backend_ready: false,
+            backend_disconnected: false,
+            auto_restart_attempts: 0,
+            auto_retry_pending: false,
+            retry_token: 0,
+            stale_disconnects_expected: 0,
             image_prompts: false,
             app_events,
             app_tx,
             backend_events,
             backend_tx,
             view: View::Chat,
+            prev_view: View::Chat,
+            view_fade_target: true,
+            empty_fade_target: false,
+            empty_fade_primed: false,
+            empty_fade_t: 0.0,
             messages: Vec::new(),
             input: String::new(),
             attachments: Vec::new(),
@@ -444,7 +507,6 @@ impl App {
             model_search: String::new(),
             refreshing_options: false,
             empty_title: random_empty_title(),
-            plugin_ui_page: plugin_ui::PluginUiPage::new(),
             plugin_page: plugins::PluginPage::new(),
             file_browser: None,
             terminal: terminal::Terminal::new(),
@@ -474,9 +536,13 @@ impl App {
     }
 
     /// Stage 2+3 on a worker thread: load config, detect backend, spawn it.
+    /// Runs automatically on the first frame (and on every reconnect):
+    /// the backend is pulled up with no user action and no official
+    /// UI window — the rust profile sets openBrowser:false, and we
+    /// only speak ACP over its stdio.
     fn start_loading(&mut self, ctx: &egui::Context) {
         self.started_loading = true;
-        self.status = "讀取設定、偵測後端…".to_owned();
+        self.status = "讀取設定、偵測並自動拉起後端（不開啟官方 UI）…".to_owned();
         let app_tx = self.app_tx.clone();
         let backend_tx = self.backend_tx.clone();
         let ctx = ctx.clone();
@@ -493,7 +559,7 @@ impl App {
             match found {
                 Some(path) => {
                     // Our rust profile: base+web+acp in one backend, so
-                    // plugins, settings and plugin UIs are one world.
+                    // plugins, settings and models are one world.
                     if let Err(e) = profile::ensure_profile() {
                         let _ = app_tx.send(AppEvent::BackendSpawnFailed(e.clone()));
                         let _ = backend_tx.send(BackendEvent::Log(e));
@@ -522,14 +588,59 @@ impl App {
         });
     }
 
+    /// Manual reconnect (settings page, missing page, disconnected
+    /// banner, plugin restart): resets the automatic-retry budget
+    /// and cancels any scheduled automatic retry.
     fn reconnect(&mut self, ctx: &egui::Context) {
+        self.auto_restart_attempts = 0;
+        self.auto_retry_pending = false;
+        self.retry_token += 1;
+        self.reconnect_inner(ctx);
+    }
+
+    /// Shared teardown + re-detect/respawn. Clears the current
+    /// session binding (a fresh session is created once the new
+    /// backend is Ready; the message list stays on screen).
+    fn reconnect_inner(&mut self, ctx: &egui::Context) {
+        if self.client.is_some() && !self.backend_disconnected {
+            // Replacing a still-live backend: dropping the client
+            // closes its stdin, it exits, and its Disconnected event
+            // is still on the way — mark it stale so it cannot kill
+            // the replacement. (An already-disconnected backend has
+            // reported its exit; nothing more is coming from it.)
+            self.stale_disconnects_expected += 1;
+        }
         self.client = None;
         self.backend_ready = false;
         self.backend_missing = false;
+        self.backend_disconnected = false;
         self.current_session = None;
         self.active_sessions.clear();
+        self.prompt_in_flight = None;
+        self.assistant_turn = None;
+        self.permission = None;
         self.started_loading = false;
         self.start_loading(ctx);
+    }
+
+    /// Schedule the single automatic retry/restart after
+    /// AUTO_RETRY_DELAY on a background thread. `reason` is shown in
+    /// the status bar and the log; callers check the attempt budget
+    /// (auto_restart_attempts == 0) before calling.
+    fn schedule_auto_retry(&mut self, ctx: &egui::Context, reason: String) {
+        self.auto_restart_attempts += 1;
+        self.auto_retry_pending = true;
+        self.retry_token += 1;
+        let token = self.retry_token;
+        self.status = reason.clone();
+        self.log_lines.push(reason);
+        let app_tx = self.app_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(AUTO_RETRY_DELAY);
+            let _ = app_tx.send(AppEvent::AutoRetryBackend(token));
+            ctx.request_repaint();
+        });
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -537,6 +648,10 @@ impl App {
             match event {
                 AppEvent::ConfigLoaded(config) => {
                     self.sidebar_open = config.sidebar_open;
+                    ANIMATIONS.store(
+                        config.animations,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     self.config = config;
                     self.status = "啟動後端…".to_owned();
                 }
@@ -545,13 +660,41 @@ impl App {
                 }
                 AppEvent::BackendSpawned(client, path) => {
                     self.backend_path = Some(path);
+                    self.backend_disconnected = false;
                     self.status = "連接後端（initialize）…".to_owned();
                     client.initialize(self.backend_tx.clone());
                     self.client = Some(client);
                 }
                 AppEvent::BackendSpawnFailed(message) => {
-                    self.backend_missing = true;
-                    self.status = message;
+                    self.backend_ready = false;
+                    if self.auto_restart_attempts == 0 {
+                        // First pull-up failed (not found / profile /
+                        // spawn error): retry once automatically
+                        // before bothering the user with the missing
+                        // page. Detection runs again on the retry, so
+                        // a backend installed in the meantime is found.
+                        self.backend_missing = false;
+                        self.schedule_auto_retry(
+                            ctx,
+                            format!("第一次拉起失敗（{message}），自動重試中…"),
+                        );
+                    } else {
+                        self.backend_missing = true;
+                        self.status = format!("自動重試後仍無法拉起後端：{message}");
+                        self.log_lines.push(self.status.clone());
+                    }
+                }
+                AppEvent::AutoRetryBackend(token) => {
+                    if token == self.retry_token && self.auto_retry_pending {
+                        self.auto_retry_pending = false;
+                        self.reconnect_inner(ctx);
+                        // start_loading overwrote the status; restate
+                        // that this pull-up is the automatic retry.
+                        self.status =
+                            "自動重試中：重新偵測並拉起後端（不開啟官方 UI）…".to_owned();
+                    }
+                    // Stale token: a manual reconnect superseded this
+                    // scheduled retry; drop it silently.
                 }
                 AppEvent::FilesPicked(paths) => {
                     for path in paths {
@@ -590,13 +733,18 @@ impl App {
         }
     }
 
-    fn handle_backend_event(&mut self, event: BackendEvent, _ctx: &egui::Context) {
+    fn handle_backend_event(&mut self, event: BackendEvent, ctx: &egui::Context) {
         match event {
             BackendEvent::Ready {
                 agent_name,
                 image_prompts,
             } => {
                 self.backend_ready = true;
+                self.backend_missing = false;
+                self.backend_disconnected = false;
+                // A backend that reached Ready earns a fresh
+                // automatic-restart budget for its next exit.
+                self.auto_restart_attempts = 0;
                 self.image_prompts = image_prompts;
                 self.status = format!("已連接 {agent_name}，載入對話與模型…");
                 if let Some(client) = &self.client {
@@ -606,7 +754,7 @@ impl App {
                 }
                 let backend = self.backend_path.clone();
                 self.plugin_page
-                    .ensure_market_installed(backend.as_deref(), _ctx);
+                    .ensure_market_installed(backend.as_deref(), ctx);
             }
             BackendEvent::SessionList(sessions) => {
                 self.backend_sessions = sessions;
@@ -695,9 +843,35 @@ impl App {
                 }
             }
             BackendEvent::Disconnected(status) => {
+                if self.stale_disconnects_expected > 0 {
+                    // Exit notice from a backend we deliberately
+                    // replaced; the current one is unaffected.
+                    self.stale_disconnects_expected -= 1;
+                    self.log_lines
+                        .push(format!("忽略舊後端程序的結束通知（{status}）"));
+                    return;
+                }
                 self.backend_ready = false;
+                self.backend_disconnected = true;
                 self.prompt_in_flight = None;
-                self.status = format!("後端已結束（{status}），到設定頁重新連接");
+                self.assistant_turn = None;
+                if self.auto_restart_attempts == 0 {
+                    // Mid-run exit (or death during initialize, before
+                    // Ready): restart once automatically. The restart
+                    // reuses reconnect, so the current session binding
+                    // is cleared and a fresh session starts on Ready.
+                    self.schedule_auto_retry(
+                        ctx,
+                        format!(
+                            "後端已結束（{status}），自動重啟中…（將重新接續新 session）"
+                        ),
+                    );
+                } else {
+                    self.status = format!(
+                        "後端已結束（{status}），自動重啟後仍失敗，請手動重新連接"
+                    );
+                    self.log_lines.push(self.status.clone());
+                }
             }
             BackendEvent::WebUi(url) => {
                 self.web_url = Some(url);
@@ -810,6 +984,8 @@ impl App {
 impl App {
     fn new_chat(&mut self) {
         self.empty_title = random_empty_title();
+        // Replay the empty-state title fade for the new chat.
+        self.empty_fade_target = !self.empty_fade_target;
         if let Some(client) = &self.client {
             self.messages.clear();
             self.assistant_turn = None;
@@ -1017,7 +1193,6 @@ enum RailIcon {
     Puzzle,
     Folder,
     Terminal,
-    Monitor,
     Gear,
 }
 
@@ -1026,17 +1201,33 @@ enum RailIcon {
 fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> bool {
     let size = egui::vec2(48.0, 48.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let dark = ui.visuals().dark_mode;
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("rail_hover", tip)),
+        response.hovered() && !selected,
+        ANIM_FAST,
+    );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("rail_press", tip)),
+        response.is_pointer_button_down_on() && !selected,
+        ANIM_PRESS,
+    );
     let painter = ui.painter();
-    if selected || response.hovered() {
-        painter.rect_filled(
-            rect,
-            12.0,
-            if selected {
-                row_selected(ui.visuals().dark_mode)
-            } else {
-                row_hover(ui.visuals().dark_mode)
-            },
-        );
+    if selected {
+        painter.rect_filled(rect, RADIUS_M, row_selected(dark));
+    } else {
+        if hover_t > 0.01 {
+            painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
+        }
+        if press_t > 0.01 {
+            painter.rect_filled(
+                rect,
+                RADIUS_M,
+                with_alpha(row_selected(dark), press_t),
+            );
+        }
     }
     if selected {
         // Accent bar on the left edge, like the reference rail.
@@ -1044,7 +1235,7 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             egui::pos2(rect.min.x - 6.0, rect.center().y - 14.0),
             egui::vec2(3.5, 28.0),
         );
-        painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(80, 170, 255));
+        painter.rect_filled(bar, RADIUS_PILL, egui::Color32::from_rgb(80, 170, 255));
     }
     let color = if selected {
         text_primary(ui.visuals().dark_mode)
@@ -1058,7 +1249,6 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             RailIcon::Puzzle => "\u{EA86}",   // Puzzle
             RailIcon::Folder => "\u{E8B7}",   // Folder
             RailIcon::Terminal => "\u{E756}", // CommandPrompt
-            RailIcon::Monitor => "\u{E7F4}",  // TVMonitor
             RailIcon::Gear => "\u{E713}",     // Settings
         };
         painter.text(
@@ -1075,7 +1265,7 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
     let r = egui::Rect::from_center_size(c, egui::vec2(22.0, 22.0));
     match icon {
         RailIcon::Chat => {
-            painter.rect_stroke(r, 5.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, RADIUS_S, stroke, egui::StrokeKind::Inside);
             painter.line_segment(
                 [egui::pos2(c.x - 5.0, r.max.y), egui::pos2(c.x - 5.0, r.max.y + 5.0)],
                 stroke,
@@ -1095,7 +1285,7 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
                     egui::pos2(c.x, c.y + 2.0),
                     egui::vec2(20.0, 18.0),
                 ),
-                4.0,
+                RADIUS_S,
                 stroke,
                 egui::StrokeKind::Inside,
             );
@@ -1113,7 +1303,7 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
         RailIcon::Terminal => {
-            painter.rect_stroke(r, 4.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, RADIUS_S, stroke, egui::StrokeKind::Inside);
             painter.line_segment(
                 [egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x - 1.0, c.y)],
                 stroke,
@@ -1124,25 +1314,6 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             );
             painter.line_segment(
                 [egui::pos2(c.x + 2.0, c.y + 5.0), egui::pos2(c.x + 7.0, c.y + 5.0)],
-                stroke,
-            );
-        }
-        RailIcon::Monitor => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(
-                    egui::pos2(c.x, c.y - 2.0),
-                    egui::vec2(24.0, 17.0),
-                ),
-                3.0,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x, c.y + 6.5), egui::pos2(c.x, c.y + 11.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x - 6.0, c.y + 11.0), egui::pos2(c.x + 6.0, c.y + 11.0)],
                 stroke,
             );
         }
@@ -1165,12 +1336,15 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
 /// soft rounding, one blue accent.
 fn polished_visuals() -> egui::Visuals {
     // Fluent dark: near-black layered surfaces, hairline strokes,
-    // one accent blue (#4CC2FF family), soft 8px rounding.
+    // one accent blue (#4CC2FF family), Fluent radius ladder.
     let mut v = egui::Visuals::dark();
     v.panel_fill = egui::Color32::from_rgb(28, 28, 28);
     v.window_fill = egui::Color32::from_rgb(36, 36, 36);
+    v.window_corner_radius = egui::CornerRadius::same(RADIUS_XL as u8);
+    v.menu_corner_radius = egui::CornerRadius::same(RADIUS_L as u8);
     v.popup_shadow = soft_shadow(true);
     v.window_shadow = soft_shadow(true);
+    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 58, 58));
     v.faint_bg_color = egui::Color32::from_rgb(43, 43, 43);
     v.extreme_bg_color = egui::Color32::from_rgb(18, 18, 18);
     v.selection.bg_fill = egui::Color32::from_rgb(38, 84, 124);
@@ -1184,14 +1358,21 @@ fn polished_visuals() -> egui::Visuals {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.corner_radius = egui::CornerRadius::same(RADIUS_M as u8);
         widget.bg_stroke = hairline;
     }
+    // Fluent state ladder: rest -> hover a step lighter -> press
+    // accent, deepened; open (menu shown) sits between rest/hover.
     v.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 58, 58);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(38, 84, 124);
+    v.widgets.open.bg_fill = egui::Color32::from_rgb(52, 52, 52);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(32, 72, 108);
     v.widgets.noninteractive.fg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 230, 230));
+    v.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 245, 245));
+    v.widgets.active.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::WHITE);
     v
 }
 
@@ -1256,12 +1437,34 @@ fn card_bg(dark: bool) -> egui::Color32 {
 
 /// Soft Fluent drop shadow for floating surfaces.
 fn soft_shadow(dark: bool) -> egui::Shadow {
+    soft_shadow_alpha(dark, 1.0)
+}
+
+/// soft_shadow scaled by a fade-in factor (0..=1).
+fn soft_shadow_alpha(dark: bool, t: f32) -> egui::Shadow {
     egui::Shadow {
         offset: [0, 6],
         blur: 24,
         spread: 0,
-        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 110 } else { 48 }),
+        color: egui::Color32::from_rgba_unmultiplied(
+            0,
+            0,
+            0,
+            ((if dark { 110.0 } else { 48.0 }) * t.clamp(0.0, 1.0)) as u8,
+        ),
     }
+}
+
+/// Color with its alpha scaled by a fade factor (0..=1), for
+/// surfaces painted before Ui::set_opacity can reach them
+/// (window/popup frames, modal backdrop).
+fn with_alpha(color: egui::Color32, t: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * t.clamp(0.0, 1.0)) as u8,
+    )
 }
 
 /// One row of the model menu: label left, current value + chevron
@@ -1271,8 +1474,28 @@ fn menu_row(ui: &mut egui::Ui, label: &str, value: &str, chevron: bool) -> bool 
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 10.0, row_hover(dark));
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("menu_row_hover", label)),
+        response.hovered(),
+        ANIM_FAST,
+    );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("menu_row_press", label)),
+        response.is_pointer_button_down_on(),
+        ANIM_PRESS,
+    );
+    if hover_t > 0.01 {
+        ui.painter()
+            .rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
+    }
+    if press_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            RADIUS_M,
+            with_alpha(row_selected(dark), press_t),
+        );
     }
     let painter = ui.painter();
     painter.text(
@@ -1316,8 +1539,11 @@ fn light_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::light();
     v.panel_fill = egui::Color32::from_rgb(243, 243, 243);
     v.window_fill = egui::Color32::from_rgb(250, 250, 250);
+    v.window_corner_radius = egui::CornerRadius::same(RADIUS_XL as u8);
+    v.menu_corner_radius = egui::CornerRadius::same(RADIUS_L as u8);
     v.popup_shadow = soft_shadow(false);
     v.window_shadow = soft_shadow(false);
+    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(208, 208, 208));
     v.faint_bg_color = egui::Color32::from_rgb(235, 235, 235);
     v.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
     v.selection.bg_fill = egui::Color32::from_rgb(178, 218, 248);
@@ -1331,14 +1557,21 @@ fn light_visuals() -> egui::Visuals {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.corner_radius = egui::CornerRadius::same(RADIUS_M as u8);
         widget.bg_stroke = hairline;
     }
+    // Same ladder as dark, mirrored: hover a step darker (more
+    // contrast on light), press accent deepened, open in between.
     v.widgets.inactive.bg_fill = egui::Color32::from_rgb(232, 232, 232);
     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 220, 220);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(190, 220, 245);
+    v.widgets.open.bg_fill = egui::Color32::from_rgb(226, 226, 226);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(160, 205, 240);
     v.widgets.noninteractive.fg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(28, 28, 28));
+    v.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(20, 20, 20));
+    v.widgets.active.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 60, 120));
     v
 }
 
@@ -1362,11 +1595,74 @@ fn animations_on() -> bool {
     ANIMATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Fluent ease-out transition of a boolean state over `duration`
+/// seconds (egui 0.38 animate_bool_with_time_and_easing with
+/// cubic_out; animate_bool_responsive is the same easing but takes
+/// its duration from Style::animation_time). Returns 0..=1.
+/// With animations disabled in config it jumps straight to the end
+/// state. Callers must call this every frame with the current
+/// state — including while a modal/menu is closed — because egui
+/// returns the end value on the very first call for an id, which
+/// would skip the fade-in.
+fn animate_bool(
+    ctx: &egui::Context,
+    id: egui::Id,
+    value: bool,
+    duration: f32,
+) -> f32 {
+    if animations_on() {
+        ctx.animate_bool_with_time_and_easing(
+            id,
+            value,
+            duration,
+            egui::emath::easing::cubic_out,
+        )
+    } else if value {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Fade-in factor replayed by flipping `target`: animate_bool
+/// animates toward the bool, so opacity is the raw value when the
+/// target is true and its complement when false. Flipping the
+/// target (page switch, new chat) therefore always starts the
+/// opacity near 0 and eases to 1, with a single persistent id —
+/// a fresh id per replay would return the end value immediately.
+/// Must be called every frame, like animate_bool. With animations
+/// disabled animate_bool jumps to the end, so this returns 1.
+fn fade_toggle(
+    ctx: &egui::Context,
+    id: egui::Id,
+    target: bool,
+    duration: f32,
+) -> f32 {
+    let raw = animate_bool(ctx, id, target, duration);
+    if target {
+        raw
+    } else {
+        1.0 - raw
+    }
+}
+
+/// Per-channel color interpolation for hover/press transitions.
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        ch(a.r(), b.r()),
+        ch(a.g(), b.g()),
+        ch(a.b(), b.b()),
+        ch(a.a(), b.a()),
+    )
+}
+
 /// Small rounded badge like the official HARNESS / 預覽版 tags.
 fn badge(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(egui::Color32::from_rgb(38, 64, 92))
-        .corner_radius(6.0)
+        .corner_radius(RADIUS_S)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.label(
@@ -1391,36 +1687,39 @@ fn nav_row(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
-    let hover_t = if animations_on() {
-        ui.ctx().animate_bool_responsive(
-            egui::Id::unique(("nav_hover", label)),
-            response.hovered() && !selected,
-        )
-    } else if response.hovered() && !selected {
-        1.0
-    } else {
-        0.0
-    };
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("nav_hover", label)),
+        response.hovered() && !selected,
+        ANIM_FAST,
+    );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("nav_press", label)),
+        response.is_pointer_button_down_on() && !selected,
+        ANIM_PRESS,
+    );
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 8.0, row_selected(dark));
+        painter.rect_filled(rect, RADIUS_M, row_selected(dark));
         let bar = egui::Rect::from_min_size(
             egui::pos2(rect.min.x + 2.0, rect.center().y - 11.0),
             egui::vec2(3.5, 22.0),
         );
-        painter.rect_filled(bar, 2.0, ACCENT);
-    } else if hover_t > 0.01 {
-        let c = row_hover(dark);
-        painter.rect_filled(
-            rect,
-            8.0,
-            egui::Color32::from_rgba_unmultiplied(
-                c.r(),
-                c.g(),
-                c.b(),
-                (hover_t * 255.0) as u8,
-            ),
-        );
+        painter.rect_filled(bar, RADIUS_PILL, ACCENT);
+    } else {
+        if hover_t > 0.01 {
+            painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
+        }
+        // Pressed gets the selected-strength fill, eased in/out:
+        // Fluent press is one step stronger than hover.
+        if press_t > 0.01 {
+            painter.rect_filled(
+                rect,
+                RADIUS_M,
+                with_alpha(row_selected(dark), press_t),
+            );
+        }
     }
     let color = if selected {
         text_primary(dark)
@@ -1463,6 +1762,69 @@ fn icon_text(glyph: &str, fallback: &str) -> egui::RichText {
     } else {
         egui::RichText::new(fallback)
     }
+}
+
+/// Self-drawn circular composer button (+ / stop / send). Unlike an
+/// egui Button — whose rect is fixed by layout, so it cannot scale
+/// without shifting neighbours — this paints its own circle, so
+/// hover lightens it and press shrinks it slightly (Fluent press
+/// feedback), both eased via animate_bool and disabled wholesale
+/// by config.animations. Returns true when clicked.
+fn circle_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    fallback: &str,
+    fill: egui::Color32,
+    glyph_color: egui::Color32,
+    enabled: bool,
+    tip: &str,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("circle_hover", tip)),
+        enabled && response.hovered(),
+        ANIM_FAST,
+    );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("circle_press", tip)),
+        enabled && response.is_pointer_button_down_on(),
+        ANIM_PRESS,
+    );
+    let radius = 17.0 * (1.0 + 0.03 * hover_t - 0.10 * press_t);
+    let base = if enabled { fill } else { with_alpha(fill, 0.35) };
+    let color = lerp_color(
+        lerp_color(base, egui::Color32::WHITE, 0.14 * hover_t),
+        egui::Color32::BLACK,
+        0.12 * press_t,
+    );
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), radius, color);
+    let glyph_color = if enabled {
+        glyph_color
+    } else {
+        with_alpha(glyph_color, 0.55)
+    };
+    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::new(16.0, egui::FontFamily::Name("icons".into())),
+            glyph_color,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(15.0),
+            glyph_color,
+        );
+    }
+    enabled && response.on_hover_text(tip).clicked()
 }
 
 fn open_url(url: &str) {
@@ -1520,16 +1882,12 @@ impl eframe::App for App {
 
         // ---- unified sidebar: wide official-style panel that
         // collapses to the 60px icon rail, animated (Fluent motion) ----
-        let expand_t = if self.config.animations {
-            ctx.animate_bool_responsive(
-                egui::Id::unique("sidebar_expand"),
-                self.sidebar_open,
-            )
-        } else if self.sidebar_open {
-            1.0
-        } else {
-            0.0
-        };
+        let expand_t = animate_bool(
+            &ctx,
+            egui::Id::unique("sidebar_expand"),
+            self.sidebar_open,
+            ANIM_SLOW,
+        );
         let sidebar_width = egui::lerp(60.0..=284.0, expand_t);
         egui::Panel::left("sidebar")
             .resizable(false)
@@ -1551,6 +1909,7 @@ impl eframe::App for App {
             });
 
         // ---- top bar ----
+        let mut want_reconnect = false;
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = self
@@ -1564,6 +1923,13 @@ impl eframe::App for App {
                         .color(text_secondary(ui.visuals().dark_mode)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.backend_disconnected
+                        && !self.auto_retry_pending
+                        && !self.backend_missing
+                        && ui.button("重新連接後端").clicked()
+                    {
+                        want_reconnect = true;
+                    }
                     if let Some((used, size)) = self.usage {
                         let frac = (used as f32 / size as f32).clamp(0.0, 1.0);
                         ui.add(
@@ -1580,9 +1946,53 @@ impl eframe::App for App {
                 });
             });
         });
+        if want_reconnect {
+            self.reconnect(&ctx);
+        }
+
+        // ---- page-switch + empty-state fades ----
+        // Computed every frame so animate_bool stays primed; a view
+        // change flips the toggle and the new page fades in. The
+        // empty-title toggle is primed false on the first frame,
+        // then flipped, so the startup title fades in too (with
+        // animations off it is simply fully visible).
+        if self.view != self.prev_view {
+            self.prev_view = self.view;
+            self.view_fade_target = !self.view_fade_target;
+        }
+        let view_t = fade_toggle(
+            &ctx,
+            egui::Id::unique("view_fade"),
+            self.view_fade_target,
+            ANIM_NORMAL,
+        );
+        self.empty_fade_t = if self.empty_fade_primed {
+            fade_toggle(
+                &ctx,
+                egui::Id::unique("empty_title_fade"),
+                self.empty_fade_target,
+                ANIM_SLOW,
+            )
+        } else {
+            let _ = animate_bool(
+                &ctx,
+                egui::Id::unique("empty_title_fade"),
+                false,
+                ANIM_SLOW,
+            );
+            self.empty_fade_primed = true;
+            self.empty_fade_target = true;
+            if animations_on() {
+                0.0
+            } else {
+                1.0
+            }
+        };
 
         // ---- main area ----
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.set_opacity(view_t);
+            match self.view {
             View::Chat => self.chat_ui(ui, &ctx),
             View::Plugins => {
                 let backend = self.backend_path.clone();
@@ -1610,27 +2020,58 @@ impl eframe::App for App {
                 self.terminal.ensure_started(&cwd, &ctx);
                 self.terminal.ui(ui, &ctx);
             }
-            View::PluginUi => {
-                let web_url = self.web_url.clone();
-                self.plugin_ui_page.ui(ui, &ctx, web_url.as_deref());
             }
         });
 
         // ---- settings modal (in-app popup, official style) ----
+        // Fade factor computed every frame (also while closed) so
+        // the appearance animates instead of egui's first call for
+        // the id returning the end value. Closing stays instant.
+        let settings_t = animate_bool(
+            &ctx,
+            egui::Id::unique("settings_modal_fade"),
+            self.settings_open,
+            ANIM_NORMAL,
+        );
         if self.settings_open {
-            self.settings_modal(&ctx);
+            self.settings_modal(&ctx, settings_t);
         }
 
         // ---- permission modal (real backend request) ----
+        let permission_t = animate_bool(
+            &ctx,
+            egui::Id::unique("permission_modal_fade"),
+            self.permission.is_some(),
+            ANIM_NORMAL,
+        );
         if let Some(prompt) = &self.permission {
             let mut answer: Option<Option<String>> = None;
+            let dark = ctx.global_style().visuals.dark_mode;
             egui::Window::new("後端請求許可")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    egui::Frame::new()
+                        .fill(with_alpha(
+                            ctx.global_style().visuals.window_fill,
+                            permission_t,
+                        ))
+                        .corner_radius(RADIUS_XL)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            with_alpha(hairline(dark), permission_t),
+                        ))
+                        .shadow(soft_shadow_alpha(dark, permission_t))
+                        .inner_margin(egui::Margin::symmetric(
+                            SPACE_L as i8,
+                            SPACE_M as i8,
+                        )),
+                )
                 .show(&ctx, |ui| {
+                    ui.set_opacity(permission_t);
                     ui.label(format!("工具呼叫：{}", prompt.tool_title));
-                    ui.add_space(8.0);
+                    ui.add_space(SPACE_S);
                     ui.horizontal(|ui| {
                         for (option_id, name) in &prompt.options {
                             if ui.button(name).clicked() {
@@ -1649,7 +2090,14 @@ impl eframe::App for App {
             }
         }
 
-        if self.prompt_in_flight.is_some() || !self.backend_ready && !self.backend_missing {
+        // Keep polling while a prompt runs, the backend is still
+        // coming up, or an automatic retry is scheduled. A settled
+        // disconnected/missing state needs no repaint loop (the
+        // retry thread and user clicks request repaints themselves).
+        if self.prompt_in_flight.is_some()
+            || self.auto_retry_pending
+            || (!self.backend_ready && !self.backend_missing && !self.backend_disconnected)
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
@@ -1675,7 +2123,9 @@ impl App {
     fn backend_dot(&self) -> egui::Color32 {
         if self.backend_ready {
             egui::Color32::from_rgb(108, 203, 95)
-        } else if self.backend_missing {
+        } else if self.backend_missing
+            || (self.backend_disconnected && !self.auto_retry_pending)
+        {
             egui::Color32::from_rgb(255, 107, 107)
         } else {
             egui::Color32::from_rgb(252, 210, 86)
@@ -1698,7 +2148,6 @@ impl App {
                 (View::Plugins, RailIcon::Puzzle, "插件"),
                 (View::Files, RailIcon::Folder, "檔案"),
                 (View::Terminal, RailIcon::Terminal, "終端機"),
-                (View::PluginUi, RailIcon::Monitor, "插件界面"),
             ] {
                 if rail_button(ui, icon, self.view == view, tip) {
                     self.view = view;
@@ -1748,7 +2197,7 @@ impl App {
                 egui::Button::new(
                     egui::RichText::new("＋  新對話").size(15.0),
                 )
-                .corner_radius(10.0)
+                .corner_radius(RADIUS_M)
                 .fill(if ui.visuals().dark_mode { egui::Color32::from_rgb(58, 58, 58) } else { egui::Color32::from_rgb(222, 222, 222) }),
             )
             .clicked()
@@ -1764,7 +2213,6 @@ impl App {
             (View::Plugins, "\u{EA86}", "插", "插件"),
             (View::Files, "\u{E8B7}", "檔", "檔案"),
             (View::Terminal, "\u{E756}", "終", "終端機"),
-            (View::PluginUi, "\u{E7F4}", "界", "插件界面"),
         ] {
             if nav_row(ui, glyph, fallback, label, self.view == view) {
                 self.view = view;
@@ -1849,11 +2297,37 @@ impl App {
                         egui::vec2(width, 38.0),
                         egui::Sense::click(),
                     );
+                    let dark = ui.visuals().dark_mode;
+                    let hover_t = animate_bool(
+                        ui.ctx(),
+                        egui::Id::unique(("conv_row_hover", id.as_str())),
+                        response.hovered() && !selected,
+                        ANIM_FAST,
+                    );
+                    let press_t = animate_bool(
+                        ui.ctx(),
+                        egui::Id::unique(("conv_row_press", id.as_str())),
+                        response.is_pointer_button_down_on() && !selected,
+                        ANIM_PRESS,
+                    );
                     let painter = ui.painter();
                     if selected {
-                        painter.rect_filled(rect, 8.0, row_selected(ui.visuals().dark_mode));
-                    } else if response.hovered() {
-                        painter.rect_filled(rect, 8.0, row_hover(ui.visuals().dark_mode));
+                        painter.rect_filled(rect, RADIUS_M, row_selected(dark));
+                    } else {
+                        if hover_t > 0.01 {
+                            painter.rect_filled(
+                                rect,
+                                RADIUS_M,
+                                with_alpha(row_hover(dark), hover_t),
+                            );
+                        }
+                        if press_t > 0.01 {
+                            painter.rect_filled(
+                                rect,
+                                RADIUS_M,
+                                with_alpha(row_selected(dark), press_t),
+                            );
+                        }
                     }
                     painter.text(
                         egui::pos2(rect.min.x + 16.0, rect.center().y),
@@ -1906,8 +2380,8 @@ impl App {
         let dark = ui.visuals().dark_mode;
         egui::Frame::new()
             .fill(card_bg(dark))
-            .corner_radius(20.0)
-            .inner_margin(egui::Margin::symmetric(16, 12))
+            .corner_radius(RADIUS_XL)
+            .inner_margin(egui::Margin::symmetric(SPACE_L as i8, SPACE_M as i8))
             .stroke(egui::Stroke::new(1.0, hairline(dark)))
             .shadow(soft_shadow(dark))
             .show(ui, |ui| {
@@ -1932,7 +2406,7 @@ impl App {
                     if let Some(i) = remove {
                         self.attachments.remove(i);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                 }
 
                 let edit = egui::TextEdit::multiline(&mut self.input)
@@ -1951,35 +2425,34 @@ impl App {
 
                 ui.horizontal(|ui| {
                     // Circular + button.
-                    if ui
-                        .add(
-                            egui::Button::new(icon_text("\u{E710}", "＋"))
-                                .corner_radius(17.0)
-                                .min_size(egui::vec2(34.0, 34.0))
-                                .fill(if ui.visuals().dark_mode { egui::Color32::from_rgb(58, 58, 58) } else { egui::Color32::from_rgb(222, 222, 222) }),
-                        )
-                        .on_hover_text("加入檔案")
-                        .clicked()
-                    {
+                    if circle_button(
+                        ui,
+                        "\u{E710}",
+                        "＋",
+                        if dark {
+                            egui::Color32::from_rgb(58, 58, 58)
+                        } else {
+                            egui::Color32::from_rgb(222, 222, 222)
+                        },
+                        text_primary(dark),
+                        true,
+                        "加入檔案",
+                    ) {
                         self.pick_files(ctx);
                     }
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             if self.prompt_in_flight.is_some() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            icon_text("\u{E71A}", "■")
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .corner_radius(17.0)
-                                        .min_size(egui::vec2(34.0, 34.0))
-                                        .fill(egui::Color32::from_rgb(150, 60, 60)),
-                                    )
-                                    .on_hover_text("停止")
-                                    .clicked()
-                                {
+                                if circle_button(
+                                    ui,
+                                    "\u{E71A}",
+                                    "■",
+                                    egui::Color32::from_rgb(150, 60, 60),
+                                    egui::Color32::WHITE,
+                                    true,
+                                    "停止",
+                                ) {
                                     if let (Some(client), Some(sid)) =
                                         (&self.client, &self.current_session)
                                     {
@@ -1990,20 +2463,15 @@ impl App {
                                 let can_send = self.backend_ready
                                     && self.current_session.is_some();
                                 // Blue circular send button.
-                                if ui
-                                    .add_enabled(
-                                        can_send,
-                                        egui::Button::new(
-                                            icon_text("\u{E724}", "↑")
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .corner_radius(17.0)
-                                        .min_size(egui::vec2(34.0, 34.0))
-                                        .fill(egui::Color32::from_rgb(38, 110, 190)),
-                                    )
-                                    .on_hover_text("送出")
-                                    .clicked()
-                                    || (enter_send && can_send)
+                                if circle_button(
+                                    ui,
+                                    "\u{E724}",
+                                    "↑",
+                                    egui::Color32::from_rgb(38, 110, 190),
+                                    egui::Color32::WHITE,
+                                    can_send,
+                                    "送出",
+                                ) || (enter_send && can_send)
                                 {
                                     self.send_prompt();
                                 }
@@ -2021,6 +2489,11 @@ impl App {
                 ui.add_space(60.0);
                 ui.heading("找不到 DeepSeek Harness 後端");
                 ui.label("這個介面需要官方 Harness 後端（dsh）才能運作，不會假裝連上。");
+                ui.label(
+                    egui::RichText::new(&self.status)
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                );
                 ui.add_space(10.0);
                 if ui.button("前往下載官方 DeepSeek Harness").clicked() {
                     open_url(INSTALL_URL);
@@ -2039,6 +2512,43 @@ impl App {
             return;
         }
 
+        // Backend down / automatic retry in flight: banner above the
+        // conversation (messages stay visible), with a manual
+        // reconnect entry once the automatic attempt is exhausted.
+        if self.backend_disconnected || self.auto_retry_pending {
+            let dark = ui.visuals().dark_mode;
+            let mut want_reconnect = false;
+            egui::Frame::new()
+                .fill(card_bg(dark))
+                .corner_radius(RADIUS_L)
+                .stroke(egui::Stroke::new(1.0, hairline(dark)))
+                .inner_margin(egui::Margin::symmetric(
+                    SPACE_L as i8,
+                    SPACE_M as i8,
+                ))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.auto_retry_pending {
+                            ui.spinner();
+                        }
+                        ui.label(
+                            egui::RichText::new(&self.status)
+                                .color(text_primary(dark)),
+                        );
+                        if self.backend_disconnected
+                            && !self.auto_retry_pending
+                            && ui.button("重新連接後端").clicked()
+                        {
+                            want_reconnect = true;
+                        }
+                    });
+                });
+            ui.add_space(SPACE_S);
+            if want_reconnect {
+                self.reconnect(ctx);
+            }
+        }
+
         // Empty state, official style: big title + badge, composer
         // centered below it (not pinned to the bottom).
         if self.messages.is_empty() && self.prompt_in_flight.is_none() {
@@ -2050,6 +2560,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     ui.vertical_centered(|ui| {
+                        ui.multiply_opacity(self.empty_fade_t);
                         ui.label(
                             egui::RichText::new(&self.empty_title)
                                 .size(34.0)
@@ -2057,7 +2568,7 @@ impl App {
                                 .color(text_primary(ui.visuals().dark_mode)),
                         );
                     });
-                    ui.add_space(26.0);
+                    ui.add_space(SPACE_XL);
                     // Workspace selector + current model, above the box.
                     ui.horizontal(|ui| {
                         if ui
@@ -2091,7 +2602,7 @@ impl App {
                                     egui::Button::new(
                                         egui::RichText::new(text).size(13.5),
                                     )
-                                    .corner_radius(18.0)
+                                    .corner_radius(RADIUS_PILL)
                                     .min_size(egui::vec2(0.0, 36.0))
                                     .fill(card_bg(ui.visuals().dark_mode))
                                     .stroke(egui::Stroke::new(
@@ -2178,7 +2689,7 @@ impl App {
                         } else {
                             egui::Color32::from_rgb(228, 228, 228)
                         })
-                        .corner_radius(18.0)
+                        .corner_radius(RADIUS_XL)
                         .inner_margin(egui::Margin::symmetric(16, 10))
                         .show(ui, |ui| {
                             ui.set_max_width(560.0);
@@ -2307,7 +2818,7 @@ impl App {
                     .size(14.0)
                     .color(text_primary(dark)),
             )
-            .corner_radius(17.0)
+            .corner_radius(RADIUS_PILL)
             .min_size(egui::vec2(0.0, 34.0))
             .fill(if self.model_menu_open {
                 row_selected(dark)
@@ -2327,6 +2838,20 @@ impl App {
             }
         }
 
+        // Fade-in factor; computed every frame (also while closed)
+        // so egui's first-call-returns-end-value cannot skip it.
+        // The frame is painted before the closure runs, so its
+        // fill/stroke/shadow alphas are scaled manually and the
+        // contents fade via set_opacity. Closing is instant (the
+        // popup un-renders), only the appearance fades. The gap
+        // below also eases 2->SPACE_S, sliding the popup ~6px
+        // into place (away from the button) as it fades.
+        let menu_t = animate_bool(
+            ui.ctx(),
+            egui::Id::unique("model_menu_fade"),
+            self.model_menu_open,
+            ANIM_NORMAL,
+        );
         let popup_id = ui.make_persistent_id("model_menu");
         let mut pick: Option<(String, Value, String)> = None;
         let mut manual_refresh = false;
@@ -2336,17 +2861,24 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .align(egui::RectAlign::TOP_END)
             .align_alternatives(&[egui::RectAlign::BOTTOM_END])
-            .gap(8.0)
+            .gap(SPACE_S - (1.0 - menu_t) * 6.0)
             .width(340.0)
             .frame(
                 egui::Frame::new()
-                    .fill(card_bg(dark))
-                    .corner_radius(16.0)
-                    .stroke(egui::Stroke::new(1.0, hairline(dark)))
-                    .shadow(soft_shadow(dark))
-                    .inner_margin(egui::Margin::symmetric(8, 8)),
+                    .fill(with_alpha(card_bg(dark), menu_t))
+                    .corner_radius(RADIUS_L)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        with_alpha(hairline(dark), menu_t),
+                    ))
+                    .shadow(soft_shadow_alpha(dark, menu_t))
+                    .inner_margin(egui::Margin::symmetric(
+                        SPACE_S as i8,
+                        SPACE_S as i8,
+                    )),
             )
             .show(|ui| {
+                ui.set_opacity(menu_t);
                 ui.set_width(324.0);
                 match &section {
                     None => {
@@ -2360,7 +2892,7 @@ impl App {
                                 section = Some(opt.id.clone());
                             }
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.separator();
                         let refresh_label = if self.refreshing_options {
                             "重新整理中…"
@@ -2443,7 +2975,7 @@ impl App {
                                     .hint_text("搜尋…")
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(SPACE_XS);
                         }
                         let query = self.model_search.trim().to_lowercase();
                         egui::ScrollArea::vertical()
@@ -2465,7 +2997,7 @@ impl App {
                                     }
                                     if choice.group != last_group {
                                         if !choice.group.is_empty() {
-                                            ui.add_space(4.0);
+                                            ui.add_space(SPACE_XS);
                                             ui.label(
                                                 egui::RichText::new(
                                                     &choice.group,
@@ -2487,18 +3019,54 @@ impl App {
                                         egui::vec2(width, 36.0),
                                         egui::Sense::click(),
                                     );
+                                    let hover_t = animate_bool(
+                                        ui.ctx(),
+                                        egui::Id::unique((
+                                            "model_choice_hover",
+                                            choice.group.as_str(),
+                                            choice.name.as_str(),
+                                        )),
+                                        resp.hovered() && !selected,
+                                        ANIM_FAST,
+                                    );
+                                    let press_t = animate_bool(
+                                        ui.ctx(),
+                                        egui::Id::unique((
+                                            "model_choice_press",
+                                            choice.group.as_str(),
+                                            choice.name.as_str(),
+                                        )),
+                                        resp.is_pointer_button_down_on()
+                                            && !selected,
+                                        ANIM_PRESS,
+                                    );
                                     if selected {
                                         ui.painter().rect_filled(
                                             rect,
-                                            10.0,
+                                            RADIUS_M,
                                             row_selected(dark),
                                         );
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            10.0,
-                                            row_hover(dark),
-                                        );
+                                    } else {
+                                        if hover_t > 0.01 {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                RADIUS_M,
+                                                with_alpha(
+                                                    row_hover(dark),
+                                                    hover_t,
+                                                ),
+                                            );
+                                        }
+                                        if press_t > 0.01 {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                RADIUS_M,
+                                                with_alpha(
+                                                    row_selected(dark),
+                                                    press_t,
+                                                ),
+                                            );
+                                        }
                                     }
                                     ui.painter().text(
                                         egui::pos2(
@@ -2540,7 +3108,17 @@ impl App {
     /// Settings as an in-app modal popup (official style): dimmed
     /// backdrop, centered rounded card, category nav on the left,
     /// card-style setting rows on the right. Not a separate window.
-    fn settings_modal(&mut self, ctx: &egui::Context) {
+    ///
+    /// Layout: two explicit columns allocated side by side (nav
+    /// fixed width, content takes the rest), each with its own
+    /// top-down layout. This matters because egui's Frame inherits
+    /// the parent Ui's layout direction: putting the nav Frame
+    /// directly inside `horizontal_top` without a vertical scope
+    /// laid the category rows out horizontally, each nav_row
+    /// claiming the full remaining width and overlapping the next
+    /// (the squeezed/overlapping categories bug), while also
+    /// pushing the content column to the right half.
+    fn settings_modal(&mut self, ctx: &egui::Context, fade_t: f32) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.settings_open = false;
             return;
@@ -2557,139 +3135,212 @@ impl App {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                    egui::Color32::from_rgba_unmultiplied(
+                        0,
+                        0,
+                        0,
+                        (150.0 * fade_t) as u8,
+                    ),
                 );
                 if response.clicked() {
                     close = true;
                 }
             });
-        let size = egui::vec2(
-            880.0_f32.min(screen.width() - 32.0),
-            620.0_f32.min(screen.height() - 32.0),
-        );
+        let (size, nav_w) = settings_modal_layout(screen.size());
+        let right_w = size.x - nav_w;
         let dark = ctx.global_style().visuals.dark_mode;
+        // Entrance: fade (frame alphas + set_opacity) plus a slight
+        // rise — the anchor offset eases from +8px to 0 with the
+        // same factor, so the card settles upward into place. The
+        // window is not movable, so re-anchoring every frame is
+        // exact; with animations off fade_t is 1 and offset is 0.
+        let rise = (1.0 - fade_t) * 8.0;
         egui::Window::new("設定")
             .title_bar(false)
             .resizable(false)
             .movable(false)
             .collapsible(false)
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, rise])
             .fixed_size(size)
             .frame(
+                // Frame is painted before the closure runs, so its
+                // fill/stroke/shadow alphas scale manually; contents
+                // fade via set_opacity below (child Uis inherit it).
                 egui::Frame::new()
-                    .fill(if dark {
-                        egui::Color32::from_rgb(36, 36, 36)
-                    } else {
-                        egui::Color32::from_rgb(250, 250, 250)
-                    })
-                    .corner_radius(16.0)
+                    .fill(with_alpha(
+                        if dark {
+                            egui::Color32::from_rgb(36, 36, 36)
+                        } else {
+                            egui::Color32::from_rgb(250, 250, 250)
+                        },
+                        fade_t,
+                    ))
+                    .corner_radius(RADIUS_XL)
                     .stroke(egui::Stroke::new(
                         1.0,
-                        if dark {
-                            egui::Color32::from_rgb(64, 64, 64)
-                        } else {
-                            egui::Color32::from_rgb(205, 205, 205)
-                        },
+                        with_alpha(
+                            if dark {
+                                egui::Color32::from_rgb(64, 64, 64)
+                            } else {
+                                egui::Color32::from_rgb(205, 205, 205)
+                            },
+                            fade_t,
+                        ),
                     ))
+                    .shadow(soft_shadow_alpha(dark, fade_t))
                     .inner_margin(0.0),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(fade_t);
                 ui.set_width(size.x);
                 ui.set_height(size.y);
                 ui.horizontal_top(|ui| {
-                    // ---- left category nav ----
-                    egui::Frame::new()
-                        .fill(sidebar_bg(dark))
-                        .corner_radius(egui::CornerRadius {
-                            nw: 16,
-                            sw: 16,
-                            ne: 0,
-                            se: 0,
-                        })
-                        .inner_margin(egui::Margin::symmetric(14, 18))
-                        .show(ui, |ui| {
-                            ui.set_width(176.0);
-                            ui.set_height(size.y - 36.0);
-                            ui.label(
-                                egui::RichText::new("設定")
-                                    .size(19.0)
-                                    .strong()
-                                    .color(text_primary(dark)),
-                            );
-                            ui.add_space(18.0);
-                            for (tab, glyph, fallback, label) in [
-                                (SettingsTab::General, "\u{E713}", "一", "一般"),
-                                (SettingsTab::Interface, "\u{E771}", "介", "介面"),
-                                (SettingsTab::Backend, "\u{E839}", "後", "後端"),
-                                (SettingsTab::About, "\u{E897}", "關", "關於"),
-                            ] {
-                                if nav_row(
-                                    ui,
-                                    glyph,
-                                    fallback,
-                                    label,
-                                    self.settings_tab == tab,
-                                ) {
-                                    self.settings_tab = tab;
-                                }
-                                ui.add_space(2.0);
-                            }
-                        });
-                    // ---- right content ----
-                    ui.vertical(|ui| {
-                        ui.set_width(size.x - 204.0);
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(22, 18))
-                            .show(ui, |ui| {
-                                ui.set_height(size.y - 36.0);
-                                ui.horizontal(|ui| {
-                                    let title = match self.settings_tab {
-                                        SettingsTab::General => "一般",
-                                        SettingsTab::Interface => "介面",
-                                        SettingsTab::Backend => "後端",
-                                        SettingsTab::About => "關於",
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(title)
-                                            .size(20.0)
-                                            .strong()
-                                            .color(text_primary(dark)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(
-                                            egui::Align::Center,
-                                        ),
-                                        |ui| {
-                                            if ui
-                                                .button(icon_text("\u{E711}", "✕"))
-                                                .on_hover_text("關閉")
-                                                .clicked()
-                                            {
-                                                close = true;
+                    // Columns butt against each other; no gap.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // ---- left category nav (fixed width) ----
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(nav_w, size.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing =
+                                egui::vec2(SPACE_S, 6.0);
+                            egui::Frame::new()
+                                .fill(sidebar_bg(dark))
+                                .corner_radius(egui::CornerRadius {
+                                    nw: RADIUS_XL as u8,
+                                    sw: RADIUS_XL as u8,
+                                    ne: 0,
+                                    se: 0,
+                                })
+                                .inner_margin(egui::Margin::symmetric(14, 18))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(nav_w - 28.0);
+                                        ui.set_height(size.y - 36.0);
+                                        ui.label(
+                                            egui::RichText::new("設定")
+                                                .size(19.0)
+                                                .strong()
+                                                .color(text_primary(dark)),
+                                        );
+                                        ui.add_space(18.0);
+                                        for (tab, glyph, fallback, label) in [
+                                            (
+                                                SettingsTab::General,
+                                                "\u{E713}",
+                                                "一",
+                                                "一般",
+                                            ),
+                                            (
+                                                SettingsTab::Interface,
+                                                "\u{E771}",
+                                                "介",
+                                                "介面",
+                                            ),
+                                            (
+                                                SettingsTab::Backend,
+                                                "\u{E839}",
+                                                "後",
+                                                "後端",
+                                            ),
+                                            (
+                                                SettingsTab::About,
+                                                "\u{E897}",
+                                                "關",
+                                                "關於",
+                                            ),
+                                        ] {
+                                            if nav_row(
+                                                ui,
+                                                glyph,
+                                                fallback,
+                                                label,
+                                                self.settings_tab == tab,
+                                            ) {
+                                                self.settings_tab = tab;
                                             }
-                                        },
-                                    );
-                                });
-                                ui.add_space(14.0);
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| match self.settings_tab {
-                                        SettingsTab::General => {
-                                            self.settings_general(ui, ctx)
-                                        }
-                                        SettingsTab::Interface => {
-                                            self.settings_interface(ui, ctx)
-                                        }
-                                        SettingsTab::Backend => {
-                                            self.settings_backend(ui, ctx)
-                                        }
-                                        SettingsTab::About => {
-                                            self.settings_about(ui, ctx)
+                                            ui.add_space(2.0);
                                         }
                                     });
-                            });
-                    });
+                                });
+                        },
+                    );
+                    // ---- right content (remaining width) ----
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, size.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing =
+                                egui::vec2(SPACE_S, 6.0);
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(22, 18))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(right_w - 44.0);
+                                        ui.set_height(size.y - 36.0);
+                                        ui.horizontal(|ui| {
+                                            let title = match self.settings_tab {
+                                                SettingsTab::General => "一般",
+                                                SettingsTab::Interface => "介面",
+                                                SettingsTab::Backend => "後端",
+                                                SettingsTab::About => "關於",
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(title)
+                                                    .size(20.0)
+                                                    .strong()
+                                                    .color(text_primary(dark)),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    if ui
+                                                        .button(icon_text(
+                                                            "\u{E711}",
+                                                            "✕",
+                                                        ))
+                                                        .on_hover_text("關閉")
+                                                        .clicked()
+                                                    {
+                                                        close = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(14.0);
+                                        egui::ScrollArea::vertical()
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                match self.settings_tab {
+                                                    SettingsTab::General => {
+                                                        self.settings_general(
+                                                            ui, ctx,
+                                                        )
+                                                    }
+                                                    SettingsTab::Interface => {
+                                                        self.settings_interface(
+                                                            ui, ctx,
+                                                        )
+                                                    }
+                                                    SettingsTab::Backend => {
+                                                        self.settings_backend(
+                                                            ui, ctx,
+                                                        )
+                                                    }
+                                                    SettingsTab::About => {
+                                                        self.settings_about(
+                                                            ui, ctx,
+                                                        )
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                        },
+                    );
                 });
             });
         if close {
@@ -2746,6 +3397,7 @@ impl App {
     fn settings_interface(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(egui::RichText::new("外觀").strong());
         ui.add_space(8.0);
+        let card_w = ((ui.available_width() - 30.0) / 3.0).clamp(96.0, 150.0);
         ui.horizontal(|ui| {
             for (value, glyph, fallback, label) in [
                 ("light", "\u{E706}", "☀", "淺色"),
@@ -2758,6 +3410,7 @@ impl App {
                     fallback,
                     label,
                     self.config.theme == value,
+                    card_w,
                 ) && self.config.theme != value
                 {
                     self.config.theme = value.to_owned();
@@ -2818,6 +3471,13 @@ impl App {
                         self.config.animations,
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    // egui's own internal transitions (collapsing
+                    // headers, scroll bars) follow Style::animation_time.
+                    let animations = self.config.animations;
+                    ctx.global_style_mut(|style| {
+                        style.animation_time =
+                            if animations { ANIM_NORMAL } else { 0.0 };
+                    });
                 }
             });
         });
@@ -2850,7 +3510,7 @@ impl App {
                 ));
             });
             ui.separator();
-            setting_row(ui, "官方 Web UI", "插件自訂界面由此載入", |ui| {
+            setting_row(ui, "官方 Web UI", "點按在瀏覽器開啟官方界面", |ui| {
                 match &self.web_url {
                     Some(url) => {
                         if ui.link(url).clicked() {
@@ -3048,13 +3708,35 @@ impl App {
     }
 }
 
+/// Settings modal size and nav-column width for a screen size.
+/// The modal caps at 880x620 and keeps a 16px screen margin; the
+/// nav column is 200px wide, shrinking to 176 then 160 as the
+/// modal narrows, so the content column keeps the remaining width
+/// (at the app's 640px minimum window: 608 modal, 176 nav, 432
+/// content). Only in extreme narrowness (<400px modal, below the
+/// app's minimum window) does the nav shrink past 160 to protect
+/// a usable content width.
+fn settings_modal_layout(screen: egui::Vec2) -> (egui::Vec2, f32) {
+    let modal_w = 880.0_f32.min((screen.x - 32.0).max(280.0));
+    let modal_h = 620.0_f32.min((screen.y - 32.0).max(280.0));
+    let nav_w: f32 = if modal_w >= 720.0 {
+        200.0
+    } else if modal_w >= 560.0 {
+        176.0
+    } else {
+        160.0
+    };
+    let nav_w = nav_w.min((modal_w - 240.0).max(96.0));
+    (egui::vec2(modal_w, modal_h), nav_w)
+}
+
 /// One settings group card: rounded fill, hairline stroke, padded rows.
 fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
-        .corner_radius(12.0)
+        .corner_radius(RADIUS_M)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .inner_margin(egui::Margin::symmetric(16, 12))
+        .inner_margin(egui::Margin::symmetric(SPACE_L as i8, SPACE_M as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -3068,6 +3750,19 @@ fn setting_row(
     desc: &str,
     control: impl FnOnce(&mut egui::Ui),
 ) {
+    if ui.available_width() < 520.0 {
+        // Narrow modal: title/description above, control below,
+        // instead of squeezing both into one row.
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(title).size(14.5));
+            if !desc.is_empty() {
+                ui.label(egui::RichText::new(desc).small().weak());
+            }
+            ui.add_space(SPACE_XS);
+            control(ui);
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 240.0).max(160.0));
@@ -3090,26 +3785,43 @@ fn theme_card(
     fallback: &str,
     label: &str,
     selected: bool,
+    width: f32,
 ) -> bool {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(150.0, 92.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, 92.0), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        12.0,
-        if selected {
-            row_selected(dark)
-        } else if response.hovered() {
-            row_hover(dark)
-        } else {
-            ui.visuals().faint_bg_color
-        },
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("theme_card_hover", label)),
+        response.hovered() && !selected,
+        ANIM_FAST,
     );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("theme_card_press", label)),
+        response.is_pointer_button_down_on() && !selected,
+        ANIM_PRESS,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, RADIUS_M, ui.visuals().faint_bg_color);
+    if selected {
+        painter.rect_filled(rect, RADIUS_M, row_selected(dark));
+    } else {
+        if hover_t > 0.01 {
+            painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
+        }
+        if press_t > 0.01 {
+            painter.rect_filled(
+                rect,
+                RADIUS_M,
+                with_alpha(row_selected(dark), press_t),
+            );
+        }
+    }
     if selected {
         painter.rect_stroke(
             rect,
-            12.0,
+            RADIUS_M,
             egui::Stroke::new(1.5, ACCENT),
             egui::StrokeKind::Inside,
         );
@@ -3291,16 +4003,6 @@ static ICON_FONT_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> eframe::Result {
-    // Plugin custom UI window mode: `<exe> --plugin-ui <url> <title> <full|small>`
-    // Loads the official Web UI in a WebView2 window (official slot logic
-    // renders the plugin's interface); closing it releases that memory.
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--plugin-ui") {
-        let url = args.get(2).cloned().unwrap_or_default();
-        let title = args.get(3).cloned().unwrap_or_else(|| "插件界面".to_owned());
-        let full = args.get(4).map(String::as_str) == Some("full");
-        std::process::exit(plugin_ui::run_window(&url, &title, full));
-    }
     // Config is read up front: the renderer choice must be known before
     // the window exists, and appearance applies from the first frame.
     let config = Config::load();
@@ -3334,8 +4036,12 @@ fn main() -> eframe::Result {
             cc.egui_ctx
                 .set_visuals(visuals_for(&config.theme, &cc.egui_ctx));
             cc.egui_ctx.global_style_mut(|style| {
-                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+                style.spacing.item_spacing = egui::vec2(SPACE_S, 6.0);
                 style.spacing.button_padding = egui::vec2(10.0, 5.0);
+                // Fluent motion for egui-internal transitions too;
+                // 0 when the user disabled animations.
+                style.animation_time =
+                    if config.animations { ANIM_NORMAL } else { 0.0 };
             });
             install_fonts(&cc.egui_ctx, config.font_family != "system");
             apply_font_size(&cc.egui_ctx, config.font_size);
@@ -3385,5 +4091,30 @@ mod tests {
         assert_eq!(level.current, json!(2));
         assert_eq!(level.current_name, "高");
         assert!(opts.effort().is_some());
+    }
+
+    #[test]
+    fn settings_modal_layout_columns() {
+        // Roomy window: full 880x620 modal, 200 nav, 680 content.
+        let (size, nav) = settings_modal_layout(egui::vec2(1180.0, 780.0));
+        assert_eq!(size, egui::vec2(880.0, 620.0));
+        assert_eq!(nav, 200.0);
+        assert_eq!(size.x - nav, 680.0);
+        // App minimum window (640x440): modal shrinks with a 16px
+        // margin, nav steps down to 176, content keeps 432.
+        let (size, nav) = settings_modal_layout(egui::vec2(640.0, 440.0));
+        assert_eq!(size, egui::vec2(608.0, 408.0));
+        assert_eq!(nav, 176.0);
+        assert_eq!(size.x - nav, 432.0);
+        // Narrower still: nav floors at 160 in the normal range.
+        let (size, nav) = settings_modal_layout(egui::vec2(500.0, 600.0));
+        assert_eq!(size.x, 468.0);
+        assert_eq!(nav, 160.0);
+        assert!(size.x - nav >= 240.0);
+        // Extreme narrowness protects the content column instead.
+        let (size, nav) = settings_modal_layout(egui::vec2(360.0, 600.0));
+        assert_eq!(size.x, 328.0);
+        assert!(nav < 160.0);
+        assert!(size.x - nav > nav);
     }
 }

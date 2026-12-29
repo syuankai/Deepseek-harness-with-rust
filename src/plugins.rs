@@ -5,7 +5,8 @@
 //!   (`dependencies` + `dsh.profile.bundles`).
 //! - Market catalog: the dsh-market index JSON
 //!   (`https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json`),
-//!   fetched only when the market source is first opened.
+//!   streamed in batches when the market source is first opened, so
+//!   plugins appear (and are searchable) while the rest downloads.
 //! - Compatibility: `engines.dsh` semver range vs the running harness
 //!   version (prereleases included, like the official
 //!   `semver.satisfies(..., { includePrerelease: true })`).
@@ -18,14 +19,18 @@ use eframe::egui;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 const CATALOG_URL: &str = "https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json";
 const PROFILE: &str = crate::profile::PROFILE;
 const MARKET_PACKAGE: &str = "dshmarket";
-const MAX_RENDERED: usize = 100;
+/// Market list page size; "載入更多" grows the visible count by this much.
+const PAGE_SIZE: usize = 50;
+/// Plugins per batch sent from the catalog streaming thread to the UI.
+const BATCH_SIZE: usize = 25;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum PluginAction {
@@ -168,12 +173,6 @@ impl LocalizedText {
 }
 
 #[derive(Deserialize, Default)]
-struct RawCatalog {
-    #[serde(default)]
-    plugins: Vec<RawPlugin>,
-}
-
-#[derive(Deserialize, Default)]
 struct RawPlugin {
     #[serde(default)]
     name: String,
@@ -256,10 +255,301 @@ fn author_string(value: &serde_json::Value) -> String {
     }
 }
 
-fn fetch_catalog() -> Result<Vec<MarketPlugin>, String> {
+/// Convert one raw catalog entry to the slim UI model. `None` for
+/// nameless entries, which cannot be installed or displayed usefully.
+fn convert_plugin(p: RawPlugin) -> Option<MarketPlugin> {
+    if p.name.is_empty() {
+        return None;
+    }
+    let title = {
+        let t = p.title.pick();
+        if t.is_empty() {
+            p.name.clone()
+        } else {
+            t
+        }
+    };
+    let search = format!(
+        "{} {} {} {}",
+        p.name,
+        p.title.all(),
+        p.description.all(),
+        p.metadata.category
+    )
+    .to_lowercase();
+    Some(MarketPlugin {
+        name: p.name,
+        title,
+        description: p.description.pick(),
+        author: author_string(&p.author),
+        homepage: p.homepage,
+        repository: p.repository.url,
+        category: p.metadata.category,
+        github_stars: p.metadata.sort_keys.github_stars,
+        // Versions are kept whole: the detail page lists them all and
+        // install/compatibility need source + engines per version.
+        versions: p
+            .versions
+            .into_iter()
+            .map(|v| MarketVersion {
+                version: v.version,
+                source_type: v.source.source_type,
+                source_url: v.source.url,
+                commit: v.source.commit,
+                path: v.source.path,
+                engines_dsh: v.engines.dsh,
+            })
+            .collect(),
+        search,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Incremental scanner for the catalog's top-level "plugins" array.
+//
+// The catalog is ~7.8MB / ~9400 plugins; instead of downloading and
+// parsing it whole before showing anything, the body is streamed and
+// each complete plugin object is cut out as soon as its closing brace
+// arrives. Scanning happens on raw bytes, so chunk boundaries may fall
+// anywhere — inside strings, escapes, or multi-byte UTF-8 — and only
+// complete objects are handed to serde_json.
+// ---------------------------------------------------------------------------
+
+#[derive(PartialEq)]
+enum ScanState {
+    /// Looking for the top-level `"plugins"` key (other fields, nested
+    /// objects included, may precede it).
+    SeekKey,
+    /// Saw `"plugins"` at depth 1; expecting `:`.
+    AfterKey,
+    /// Saw `"plugins":`; expecting `[`.
+    AfterColon,
+    /// Inside the plugins array, between elements.
+    InArray,
+    /// Inside one array element (object captured, others skipped).
+    InElement,
+    /// Skipping a primitive element (number/bool/null) to its terminator.
+    SkipPrimitive,
+    /// Closing `]` of the plugins array seen; the rest is ignored.
+    Done,
+}
+
+struct CatalogScanner {
+    state: ScanState,
+    /// Structural `{}`/`[]` depth while seeking the key. The key only
+    /// counts at depth 1, so a nested `"plugins"` is not mistaken for it.
+    depth: i32,
+    in_string: bool,
+    escaped: bool,
+    /// Content of the string being scanned while seeking, capped: only
+    /// an exact `plugins` match matters, anything longer is overflow.
+    string_buf: Vec<u8>,
+    string_overflow: bool,
+    /// Bytes of the plugin object currently being captured.
+    object: Vec<u8>,
+    object_depth: i32,
+    capture: bool,
+}
+
+impl CatalogScanner {
+    fn new() -> Self {
+        Self {
+            state: ScanState::SeekKey,
+            depth: 0,
+            in_string: false,
+            escaped: false,
+            string_buf: Vec::new(),
+            string_overflow: false,
+            object: Vec::new(),
+            object_depth: 0,
+            capture: false,
+        }
+    }
+
+    /// The plugins array was found (streaming has begun).
+    fn started(&self) -> bool {
+        matches!(
+            self.state,
+            ScanState::InArray
+                | ScanState::InElement
+                | ScanState::SkipPrimitive
+                | ScanState::Done
+        )
+    }
+
+    /// The plugins array's closing `]` was seen.
+    fn is_done(&self) -> bool {
+        self.state == ScanState::Done
+    }
+
+    /// Feed one chunk; returns the JSON bytes of every plugin object
+    /// completed by it, in catalog order.
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chunk.len() {
+            // step() returns false when the byte must be reprocessed in
+            // the new state (only AfterKey/AfterColon fall back to
+            // SeekKey, which always consumes, so this cannot spin).
+            if self.step(chunk[i], &mut out) {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn start_string(&mut self) {
+        self.in_string = true;
+        self.escaped = false;
+        self.string_buf.clear();
+        self.string_overflow = false;
+    }
+
+    /// Consume one byte inside a string; true when the string just ended.
+    /// With `record`, plain content bytes are kept for the key match; an
+    /// escape disqualifies the match (catalog keys are plain ASCII).
+    fn string_step(&mut self, byte: u8, record: bool) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            self.string_overflow = true;
+            return false;
+        }
+        match byte {
+            b'\\' => {
+                self.escaped = true;
+                self.string_overflow = true;
+                false
+            }
+            b'"' => {
+                self.in_string = false;
+                true
+            }
+            _ => {
+                if record {
+                    if self.string_buf.len() < 16 {
+                        self.string_buf.push(byte);
+                    } else {
+                        self.string_overflow = true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn step(&mut self, byte: u8, out: &mut Vec<Vec<u8>>) -> bool {
+        match self.state {
+            ScanState::SeekKey => {
+                if self.in_string {
+                    if self.string_step(byte, true)
+                        && self.depth == 1
+                        && !self.string_overflow
+                        && self.string_buf == b"plugins"
+                    {
+                        self.state = ScanState::AfterKey;
+                    }
+                } else {
+                    match byte {
+                        b'"' => self.start_string(),
+                        b'{' | b'[' => self.depth += 1,
+                        b'}' | b']' => self.depth -= 1,
+                        _ => {}
+                    }
+                }
+                true
+            }
+            ScanState::AfterKey => match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => true,
+                b':' => {
+                    self.state = ScanState::AfterColon;
+                    true
+                }
+                _ => {
+                    self.state = ScanState::SeekKey;
+                    false
+                }
+            },
+            ScanState::AfterColon => match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => true,
+                b'[' => {
+                    self.state = ScanState::InArray;
+                    true
+                }
+                _ => {
+                    self.state = ScanState::SeekKey;
+                    false
+                }
+            },
+            ScanState::InArray => {
+                match byte {
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' => {}
+                    b']' => self.state = ScanState::Done,
+                    b'{' => {
+                        self.capture = true;
+                        self.object_depth = 1;
+                        self.object.clear();
+                        self.object.push(byte);
+                        self.state = ScanState::InElement;
+                    }
+                    b'[' => {
+                        self.capture = false;
+                        self.object_depth = 1;
+                        self.state = ScanState::InElement;
+                    }
+                    b'"' => {
+                        self.capture = false;
+                        self.object_depth = 0;
+                        self.start_string();
+                        self.state = ScanState::InElement;
+                    }
+                    _ => self.state = ScanState::SkipPrimitive,
+                }
+                true
+            }
+            ScanState::InElement => {
+                if self.capture {
+                    self.object.push(byte);
+                }
+                if self.in_string {
+                    if self.string_step(byte, false) && self.object_depth == 0 {
+                        // A bare string element just ended.
+                        self.state = ScanState::InArray;
+                    }
+                } else {
+                    match byte {
+                        b'"' => self.start_string(),
+                        b'{' | b'[' => self.object_depth += 1,
+                        b'}' | b']' => {
+                            self.object_depth -= 1;
+                            if self.object_depth == 0 {
+                                if self.capture {
+                                    out.push(std::mem::take(&mut self.object));
+                                }
+                                self.state = ScanState::InArray;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            }
+            ScanState::SkipPrimitive => {
+                match byte {
+                    b',' => self.state = ScanState::InArray,
+                    b']' => self.state = ScanState::Done,
+                    _ => {}
+                }
+                true
+            }
+            ScanState::Done => true,
+        }
+    }
+}
+
+fn catalog_agent() -> ureq::Agent {
     // native-tls (Schannel on Windows) must be selected explicitly;
     // ureq's default provider is rustls, which we don't compile in.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -267,66 +557,98 @@ fn fetch_catalog() -> Result<Vec<MarketPlugin>, String> {
                 .build(),
         )
         .build()
-        .into();
+        .into()
+}
+
+/// Stream the catalog, handing converted plugins to `on_batch` in
+/// batches (every `BATCH_SIZE` plugins, or when a chunk boundary finds
+/// the last flush at least 50ms old) so the UI can show them while the
+/// rest downloads. Plugins keep catalog order: streaming cannot sort
+/// globally by stars, so no sorting is done (stars still display).
+///
+/// Returns `(delivered, skipped_malformed)`. On error, batches already
+/// handed over stay valid; the caller keeps them and offers a retry.
+fn fetch_catalog_streaming(
+    on_batch: &mut dyn FnMut(Vec<MarketPlugin>),
+) -> Result<(usize, usize), String> {
+    let agent = catalog_agent();
     let mut response = agent
         .get(CATALOG_URL)
         .call()
         .map_err(|e| format!("抓取插件索引失敗：{e}"))?;
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("讀取插件索引失敗：{e}"))?;
-    let raw: RawCatalog =
-        serde_json::from_str(&text).map_err(|e| format!("解析插件索引失敗：{e}"))?;
-    drop(text);
-    let mut plugins: Vec<MarketPlugin> = raw
-        .plugins
-        .into_iter()
-        .filter(|p| !p.name.is_empty())
-        .map(|p| {
-            let title = {
-                let t = p.title.pick();
-                if t.is_empty() {
-                    p.name.clone()
-                } else {
-                    t
+    let mut reader = response.body_mut().as_reader();
+    let mut scanner = CatalogScanner::new();
+    let mut batch: Vec<MarketPlugin> = Vec::with_capacity(BATCH_SIZE);
+    let mut total = 0usize;
+    let mut skipped = 0usize;
+    let mut last_flush = Instant::now();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                if !batch.is_empty() {
+                    on_batch(std::mem::take(&mut batch));
                 }
-            };
-            let search = format!(
-                "{} {} {} {}",
-                p.name,
-                p.title.all(),
-                p.description.all(),
-                p.metadata.category
-            )
-            .to_lowercase();
-            MarketPlugin {
-                name: p.name,
-                title,
-                description: p.description.pick(),
-                author: author_string(&p.author),
-                homepage: p.homepage,
-                repository: p.repository.url,
-                category: p.metadata.category,
-                github_stars: p.metadata.sort_keys.github_stars,
-                versions: p
-                    .versions
-                    .into_iter()
-                    .map(|v| MarketVersion {
-                        version: v.version,
-                        source_type: v.source.source_type,
-                        source_url: v.source.url,
-                        commit: v.source.commit,
-                        path: v.source.path,
-                        engines_dsh: v.engines.dsh,
-                    })
-                    .collect(),
-                search,
+                return Err(format!("讀取插件索引失敗：{e}"));
             }
-        })
-        .collect();
-    plugins.sort_by(|a, b| b.github_stars.cmp(&a.github_stars));
-    Ok(plugins)
+        };
+        if n == 0 {
+            break;
+        }
+        for object in scanner.feed(&buf[..n]) {
+            match serde_json::from_slice::<RawPlugin>(&object) {
+                Ok(raw) => {
+                    if let Some(plugin) = convert_plugin(raw) {
+                        batch.push(plugin);
+                        total += 1;
+                    }
+                }
+                // One malformed entry must not kill the whole catalog.
+                Err(_) => skipped += 1,
+            }
+            if batch.len() >= BATCH_SIZE {
+                on_batch(std::mem::take(&mut batch));
+                last_flush = Instant::now();
+            }
+        }
+        if !batch.is_empty() && last_flush.elapsed() >= Duration::from_millis(50) {
+            on_batch(std::mem::take(&mut batch));
+            last_flush = Instant::now();
+        }
+    }
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+    if !scanner.started() {
+        return Err("解析插件索引失敗：找不到 plugins 陣列".to_owned());
+    }
+    if !scanner.is_done() {
+        return Err(format!("插件索引傳輸中斷（已載入 {total} 個插件）"));
+    }
+    Ok((total, skipped))
+}
+
+/// Background-thread entry: stream batches to the UI, then Done/Error.
+fn stream_catalog(tx: Sender<Event>, ctx: egui::Context) {
+    let result = fetch_catalog_streaming(&mut |batch| {
+        let _ = tx.send(Event::CatalogBatch(batch));
+        ctx.request_repaint();
+    });
+    match result {
+        Ok((total, skipped)) => {
+            if skipped > 0 {
+                let _ = tx.send(Event::Log(format!(
+                    "插件索引有 {skipped} 個條目解析失敗，已略過"
+                )));
+            }
+            let _ = tx.send(Event::CatalogDone(total));
+        }
+        Err(e) => {
+            let _ = tx.send(Event::CatalogError(e));
+        }
+    }
+    ctx.request_repaint();
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +757,12 @@ fn display_command(backend: &Path, args: &[String]) -> String {
 
 enum Event {
     Installed(Result<Vec<InstalledEntry>, String>),
-    Catalog(Result<Vec<MarketPlugin>, String>),
+    /// One streamed batch of catalog plugins (appended; indices stable).
+    CatalogBatch(Vec<MarketPlugin>),
+    /// Catalog stream finished; total plugins delivered.
+    CatalogDone(usize),
+    /// Catalog stream failed; already-delivered batches stay loaded.
+    CatalogError(String),
     Log(String),
     CommandDone { label: String, success: bool },
 }
@@ -530,6 +857,18 @@ struct ConfirmAction {
     label: String,
 }
 
+/// Incremental search/compatibility filter over the catalog. While the
+/// catalog streams in, only newly appended plugins are processed
+/// (`processed` = catalog length already covered); a query/version
+/// change or a catalog reset (processed > len) recomputes from scratch.
+struct FilterCache {
+    query: String,
+    version: String,
+    processed: usize,
+    /// (plugin idx, recommended version idx) pairs, catalog order.
+    result: Vec<(usize, usize)>,
+}
+
 pub struct PluginPage {
     source: Source,
     events: Receiver<Event>,
@@ -541,14 +880,17 @@ pub struct PluginPage {
     installed_loaded_once: bool,
     installed_error: Option<String>,
 
-    catalog: Option<Vec<MarketPlugin>>,
+    /// Streamed catalog, appended batch by batch; indices never move,
+    /// so an open detail page stays valid while loading continues.
+    catalog: Vec<MarketPlugin>,
     catalog_loading: bool,
     catalog_requested: bool,
     catalog_error: Option<String>,
     search: String,
     detail: Option<usize>,
-    /// Cache: (query, dsh_version) -> (plugin idx, recommended version idx)
-    filter_cache: Option<(String, String, Vec<(usize, usize)>)>,
+    /// How many filtered plugins the market list currently shows.
+    visible_count: usize,
+    filter_cache: Option<FilterCache>,
 
     confirm: Option<ConfirmAction>,
     running: Option<String>,
@@ -571,12 +913,13 @@ impl PluginPage {
             installed_loading: false,
             installed_loaded_once: false,
             installed_error: None,
-            catalog: None,
+            catalog: Vec::new(),
             catalog_loading: false,
             catalog_requested: false,
             catalog_error: None,
             search: String::new(),
             detail: None,
+            visible_count: PAGE_SIZE,
             filter_cache: None,
             confirm: None,
             running: None,
@@ -655,18 +998,24 @@ impl PluginPage {
         });
     }
 
+    /// Start streaming the catalog from scratch (any partial catalog
+    /// from a failed attempt is discarded first). No-op while a load is
+    /// running or after one completed; after an error
+    /// `catalog_requested` is cleared, so this doubles as the retry.
     fn load_catalog(&mut self, ctx: &egui::Context) {
-        if self.catalog_requested {
+        if self.catalog_requested || self.catalog_loading {
             return;
         }
         self.catalog_requested = true;
         self.catalog_loading = true;
+        self.catalog_error = None;
+        self.catalog.clear();
+        self.detail = None;
+        self.filter_cache = None;
+        self.visible_count = PAGE_SIZE;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Event::Catalog(fetch_catalog()));
-            ctx.request_repaint();
-        });
+        std::thread::spawn(move || stream_catalog(tx, ctx));
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -686,23 +1035,21 @@ impl PluginPage {
                         Err(e) => self.installed_error = Some(e),
                     }
                 }
-                Event::Catalog(result) => {
+                Event::CatalogBatch(batch) => {
+                    self.catalog.extend(batch);
+                }
+                Event::CatalogDone(total) => {
                     self.catalog_loading = false;
-                    match result {
-                        Ok(plugins) => {
-                            self.log.push(format!(
-                                "插件索引載入完成：{} 個插件",
-                                plugins.len()
-                            ));
-                            self.catalog = Some(plugins);
-                            self.filter_cache = None;
-                            self.catalog_error = None;
-                        }
-                        Err(e) => {
-                            self.catalog_error = Some(e);
-                            self.catalog_requested = false; // allow retry
-                        }
-                    }
+                    self.catalog_error = None;
+                    self.log
+                        .push(format!("插件索引載入完成：{total} 個插件"));
+                }
+                Event::CatalogError(e) => {
+                    self.catalog_loading = false;
+                    self.catalog_error = Some(e);
+                    // Allow retry; already-loaded plugins stay visible
+                    // until the retry clears them and refetches.
+                    self.catalog_requested = false;
                 }
                 Event::Log(line) => {
                     self.log.push(line);
@@ -938,30 +1285,42 @@ impl PluginPage {
         }
     }
 
+    /// Plugins matching the search text with a version compatible with
+    /// `dsh_version`, in catalog order. Incremental: while streaming,
+    /// only plugins appended since the last call are examined, so the
+    /// result grows with the catalog without rescanning it per batch.
     fn filtered(&mut self, dsh_version: &str) -> Vec<(usize, usize)> {
         let query = self.search.trim().to_lowercase();
-        if let Some((cached_query, cached_version, result)) = &self.filter_cache {
-            if *cached_query == query && cached_version == dsh_version {
-                return result.clone();
-            }
+        let cache = self.filter_cache.get_or_insert_with(|| FilterCache {
+            query: query.clone(),
+            version: dsh_version.to_owned(),
+            processed: 0,
+            result: Vec::new(),
+        });
+        if cache.query != query
+            || cache.version != dsh_version
+            || cache.processed > self.catalog.len()
+        {
+            cache.query = query.clone();
+            cache.version = dsh_version.to_owned();
+            cache.processed = 0;
+            cache.result.clear();
         }
-        let mut result = Vec::new();
-        if let Some(catalog) = &self.catalog {
-            if !dsh_version.is_empty() {
-                for (i, plugin) in catalog.iter().enumerate() {
-                    if !query.is_empty() && !plugin.search.contains(&query) {
-                        continue;
-                    }
-                    // Filter out plugins with no version compatible with the
-                    // running harness, per the official logic.
-                    if let Some(recommended) = plugin.recommended(dsh_version) {
-                        result.push((i, recommended));
-                    }
+        if !dsh_version.is_empty() {
+            for i in cache.processed..self.catalog.len() {
+                let plugin = &self.catalog[i];
+                if !query.is_empty() && !plugin.search.contains(&query) {
+                    continue;
+                }
+                // Filter out plugins with no version compatible with the
+                // running harness, per the official logic.
+                if let Some(recommended) = plugin.recommended(dsh_version) {
+                    cache.result.push((i, recommended));
                 }
             }
+            cache.processed = self.catalog.len();
         }
-        self.filter_cache = Some((query, dsh_version.to_owned(), result.clone()));
-        result
+        cache.result.clone()
     }
 
     fn market_ui(
@@ -971,26 +1330,74 @@ impl PluginPage {
         backend: Option<&Path>,
         dsh_version: &str,
     ) {
+        // Loading and error states are banners, not blockers: whatever
+        // has streamed in so far stays searchable below them.
         if self.catalog_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("抓取 dsh-market 插件索引中…");
+                ui.label(format!(
+                    "抓取 dsh-market 插件索引中…已載入 {} 個插件",
+                    self.catalog.len()
+                ));
             });
-            return;
         }
-        if let Some(error) = &self.catalog_error {
-            ui.label(
-                egui::RichText::new(error).color(egui::Color32::from_rgb(255, 130, 130)),
-            );
-            if ui.button("重試").clicked() {
-                self.catalog_error = None;
+        if let Some(error) = self.catalog_error.clone() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&error)
+                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                );
+                if ui.button("重試").clicked() {
+                    // Clears the partial catalog and refetches.
+                    self.load_catalog(ctx);
+                }
+            });
+            if !self.catalog.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "以下為中斷前已載入的 {} 個插件",
+                        self.catalog.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        }
+        if !self.catalog_requested
+            && !self.catalog_loading
+            && self.catalog.is_empty()
+            && self.catalog_error.is_none()
+        {
+            ui.label("尚未載入插件索引。");
+            if ui.button("載入插件索引").clicked() {
                 self.load_catalog(ctx);
             }
             return;
         }
-        if self.catalog.is_none() {
-            ui.label("尚未載入插件索引。");
-            return;
+
+        let mut search_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("搜尋");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("名稱 / 標題 / 描述")
+                        .desired_width(320.0),
+                )
+                .changed()
+            {
+                search_changed = true;
+            }
+            if !dsh_version.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("相容於 dsh {dsh_version}"))
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+        if search_changed {
+            self.visible_count = PAGE_SIZE;
         }
         if dsh_version.is_empty() {
             ui.label(
@@ -1002,38 +1409,36 @@ impl PluginPage {
             return;
         }
 
-        ui.horizontal(|ui| {
-            ui.label("搜尋");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("名稱 / 標題 / 描述")
-                    .desired_width(320.0),
-            );
-            ui.label(
-                egui::RichText::new(format!("相容於 dsh {dsh_version}"))
-                    .small()
-                    .weak(),
-            );
-        });
-
         let filtered = self.filtered(dsh_version);
+        let visible_count = self.visible_count;
         ui.label(
-            egui::RichText::new(format!(
-                "共 {} 個相容插件，顯示前 {} 個",
-                filtered.len(),
-                filtered.len().min(MAX_RENDERED)
-            ))
+            egui::RichText::new(if self.catalog_loading {
+                format!(
+                    "已載入 {} 個插件，其中 {} 個相容，顯示前 {} 個（載入中，結果會增加）",
+                    self.catalog.len(),
+                    filtered.len(),
+                    filtered.len().min(visible_count)
+                )
+            } else {
+                format!(
+                    "共 {} 個相容插件，顯示前 {} 個",
+                    filtered.len(),
+                    filtered.len().min(visible_count)
+                )
+            })
             .small()
             .weak(),
         );
 
         let mut open_detail: Option<usize> = None;
         let mut install: Option<(usize, usize)> = None;
-        let catalog = self.catalog.as_ref().expect("catalog loaded");
+        let mut load_more = false;
+        let filtered_len = filtered.len();
+        let catalog = &self.catalog;
         egui::ScrollArea::vertical()
             .id_salt("market-list")
             .show(ui, |ui| {
-                for &(plugin_idx, version_idx) in filtered.iter().take(MAX_RENDERED) {
+                for &(plugin_idx, version_idx) in filtered.iter().take(visible_count) {
                     let plugin = &catalog[plugin_idx];
                     let version = &plugin.versions[version_idx];
                     let installed = self.installed_names.contains(&plugin.name);
@@ -1098,8 +1503,21 @@ impl PluginPage {
                         });
                     ui.add_space(8.0);
                 }
+                if filtered_len > visible_count
+                    && ui
+                        .button(format!(
+                            "載入更多（還有 {} 個）",
+                            filtered_len - visible_count
+                        ))
+                        .clicked()
+                {
+                    load_more = true;
+                }
             });
 
+        if load_more {
+            self.visible_count += PAGE_SIZE;
+        }
         if let Some(idx) = open_detail {
             self.detail = Some(idx);
         }
@@ -1119,11 +1537,7 @@ impl PluginPage {
             self.detail = None;
             return;
         }
-        let Some(catalog) = &self.catalog else {
-            ui.label("索引尚未載入。");
-            return;
-        };
-        let Some(plugin) = catalog.get(plugin_idx) else {
+        let Some(plugin) = self.catalog.get(plugin_idx) else {
             self.detail = None;
             return;
         };
@@ -1243,10 +1657,10 @@ impl PluginPage {
         plugin_idx: usize,
         version_idx: usize,
     ) {
-        let (Some(backend), Some(catalog)) = (backend, &self.catalog) else {
+        let Some(backend) = backend else {
             return;
         };
-        let Some(plugin) = catalog.get(plugin_idx) else {
+        let Some(plugin) = self.catalog.get(plugin_idx) else {
             return;
         };
         let Some(version) = plugin.versions.get(version_idx) else {
@@ -1498,14 +1912,21 @@ pub fn satisfies(version: &str, range: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{fetch_catalog, satisfies};
+    use super::{
+        convert_plugin, fetch_catalog_streaming, satisfies, CatalogScanner, RawPlugin,
+    };
 
-    /// Real dsh-market catalog: fetch + parse + compatibility filter.
-    /// Run with: cargo test real_catalog -- --ignored
+    /// Real dsh-market catalog: streamed fetch + parse + compatibility
+    /// filter. Run with: cargo test real_catalog -- --ignored
     #[test]
     #[ignore]
     fn real_catalog_parses_and_filters() {
-        let plugins = fetch_catalog().expect("fetch dsh-market catalog");
+        let mut plugins = Vec::new();
+        let (total, _skipped) = fetch_catalog_streaming(&mut |batch| {
+            plugins.extend(batch);
+        })
+        .expect("stream dsh-market catalog");
+        assert_eq!(total, plugins.len());
         assert!(plugins.len() > 1000, "only {} plugins", plugins.len());
         let market = plugins
             .iter()
@@ -1520,6 +1941,75 @@ mod tests {
             .filter(|p| p.recommended("0.4.0-rc.1").is_some())
             .count();
         assert!(compatible > 100, "only {compatible} compatible plugins");
+    }
+
+    /// Fake catalog exercising the scanner's hard cases: a decoy
+    /// `"plugins"` inside a string value and nested in another field
+    /// before the real array, braces/brackets and escaped quotes inside
+    /// strings, non-object array elements, and Chinese text (multi-byte
+    /// UTF-8 split across chunk boundaries by the 1-byte feeding below).
+    const FAKE_CATALOG: &str = r##"{"generatedAt":"2026-01-01","note":"\"plugins\": [{\"name\":\"decoy\"}]","meta":{"plugins":[{"name":"nested-decoy"}]},"count":3,"plugins":[{"name":"alpha","title":{"zh":"甲插件 {[]} \"引號\" \\ 反斜線"},"description":"括號 } ] [ { 與跳脫 \" 還有中文測試","metadata":{"category":"工具","sortKeys":{"github_stars":42}},"versions":[{"version":"1.0.0","source":{"type":"npm"},"engines":{"dsh":">=0.1.0"}}]},"junk",42,true,{"name":"beta","description":"中文跨邊界測試","versions":[]},{"name":"gamma","nested":{"a":[1,{"b":"}]"}]},"versions":[]}],"tail":true}"##;
+
+    fn scan_in_chunks(json: &str, sizes: &[usize]) -> (Vec<Vec<u8>>, CatalogScanner) {
+        let mut scanner = CatalogScanner::new();
+        let bytes = json.as_bytes();
+        let mut out = Vec::new();
+        let (mut i, mut s) = (0, 0);
+        while i < bytes.len() {
+            let n = sizes[s % sizes.len()].min(bytes.len() - i);
+            out.extend(scanner.feed(&bytes[i..i + n]));
+            i += n;
+            s += 1;
+        }
+        (out, scanner)
+    }
+
+    #[test]
+    fn scanner_extracts_plugins_in_any_chunking() {
+        // Whole input, 1-byte chunks (splits every escape and every
+        // multi-byte UTF-8 sequence), and irregular chunk sizes.
+        for sizes in [&[usize::MAX][..], &[1][..], &[3, 7, 1, 64, 2, 13, 5][..]] {
+            let (objects, scanner) = scan_in_chunks(FAKE_CATALOG, sizes);
+            assert!(scanner.started() && scanner.is_done());
+            assert_eq!(objects.len(), 3, "chunk sizes {sizes:?}");
+            let names: Vec<String> = objects
+                .iter()
+                .map(|o| {
+                    serde_json::from_slice::<RawPlugin>(o)
+                        .expect("extracted object parses")
+                        .name
+                })
+                .collect();
+            assert_eq!(names, ["alpha", "beta", "gamma"]);
+            // Content survives intact through conversion.
+            let alpha = convert_plugin(
+                serde_json::from_slice::<RawPlugin>(&objects[0]).unwrap(),
+            )
+            .expect("alpha converts");
+            assert!(alpha.title.contains("甲插件"), "title: {}", alpha.title);
+            assert!(alpha.description.contains("中文測試"));
+            assert_eq!(alpha.github_stars, 42);
+            assert_eq!(alpha.versions.len(), 1);
+            assert!(alpha.search.contains("甲插件"));
+        }
+    }
+
+    #[test]
+    fn scanner_handles_empty_and_truncated() {
+        let (objects, scanner) = scan_in_chunks(r#"{"plugins":[]}"#, &[1]);
+        assert!(objects.is_empty() && scanner.is_done());
+
+        // Truncated mid-object: nothing emitted for the partial plugin,
+        // started but not done (the caller reports the interruption and
+        // keeps whatever completed before it).
+        let (objects, scanner) =
+            scan_in_chunks(r#"{"plugins":[{"name":"x"},{"name":"y""#, &[4]);
+        assert_eq!(objects.len(), 1);
+        assert!(scanner.started() && !scanner.is_done());
+
+        // No plugins array at all.
+        let (objects, scanner) = scan_in_chunks(r#"{"other":[1,2]}"#, &[2]);
+        assert!(objects.is_empty() && !scanner.started());
     }
 
     #[test]
