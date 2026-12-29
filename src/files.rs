@@ -9,6 +9,11 @@
 //!   "load external" or "keep mine (overwrite on save)". Neither side is
 //!   ever silently overwritten.
 
+use crate::ui_theme::{
+    danger_text, glyph, icon_label_job, icon_text, sidebar_bg, status_dot, strong_text,
+    warning_text,
+    RADIUS_L, SPACE_20, TEXT_CAPTION, TEXT_UI,
+};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -283,21 +288,29 @@ impl FileBrowser {
         // ---- left: directory tree ----
         egui::Panel::left("file_browser_tree")
             .resizable(true)
-            .default_size(260.0)
+            .default_size(264.0)
             .size_range(160.0..=480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(sidebar_bg(ui.visuals().dark_mode))
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
+            )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(
+                        strong_text(
                             self.root
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| self.root.to_string_lossy().into_owned()),
                         )
-                        .strong(),
                     )
                     .on_hover_text(self.root.to_string_lossy());
-                    if ui.small_button("↻").on_hover_text("重新整理").clicked() {
+                    if ui
+                        .small_button(icon_text(glyph::REFRESH, "↻"))
+                        .on_hover_text("重新整理")
+                        .clicked()
+                    {
                         self.refresh(ctx);
                     }
                 });
@@ -319,7 +332,7 @@ impl FileBrowser {
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 14.0);
                 ui.spinner();
-                ui.label(egui::RichText::new("讀取中…").small().weak());
+                ui.label(egui::RichText::new("讀取中…").size(TEXT_CAPTION).weak());
             });
             return;
         }
@@ -328,8 +341,8 @@ impl FileBrowser {
                 ui.add_space(depth as f32 * 14.0);
                 ui.label(
                     egui::RichText::new(format!("無法讀取：{error}"))
-                        .small()
-                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                        .size(TEXT_CAPTION)
+                        .color(danger_text(ui.visuals().dark_mode)),
                 );
             });
             return;
@@ -347,22 +360,47 @@ impl FileBrowser {
                 if entry.is_dir {
                     let expanded = self.expanded.contains(&entry.path);
                     if ui
-                        .small_button(if expanded { "▼" } else { "▶" })
+                        .small_button(icon_text(
+                            if expanded {
+                                glyph::CHEVRON_DOWN
+                            } else {
+                                glyph::CHEVRON_RIGHT
+                            },
+                            if expanded { "▼" } else { "▶" },
+                        ))
                         .clicked()
                     {
                         self.toggle_dir(&entry.path, ctx);
                     }
                     if ui
-                        .selectable_label(false, format!("📁 {}", entry.name))
+                        .selectable_label(
+                            false,
+                            icon_label_job(
+                                glyph::FOLDER,
+                                "夾",
+                                &entry.name,
+                                TEXT_UI,
+                                ui.visuals().text_color(),
+                            ),
+                        )
                         .clicked()
                     {
                         self.toggle_dir(&entry.path, ctx);
                     }
                 } else {
-                    ui.add_space(18.0);
+                    ui.add_space(SPACE_20);
                     let selected = self.open_path.as_deref() == Some(entry.path.as_path());
                     if ui
-                        .selectable_label(selected, format!("📄 {}", entry.name))
+                        .selectable_label(
+                            selected,
+                            icon_label_job(
+                                glyph::PAGE,
+                                "檔",
+                                &entry.name,
+                                TEXT_UI,
+                                ui.visuals().text_color(),
+                            ),
+                        )
                         .clicked()
                     {
                         self.open_file(entry.path.clone());
@@ -380,7 +418,7 @@ impl FileBrowser {
                     egui::RichText::new(format!(
                         "（只列前 {MAX_ENTRIES_PER_DIR} 項，其餘截斷）"
                     ))
-                    .small()
+                    .size(TEXT_CAPTION)
                     .weak(),
                 );
             });
@@ -401,10 +439,10 @@ impl FileBrowser {
     fn editor_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(path) = self.open_path.clone() else {
             ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
-                ui.label(egui::RichText::new("從左側選一個檔案開啟").weak());
+                ui.add_space(64.0);
+                ui.label(egui::RichText::new("從左側選一個檔案開啟").size(TEXT_UI).color(crate::ui_theme::text_secondary(ui.visuals().dark_mode)));
                 if !self.status.is_empty() {
-                    ui.label(egui::RichText::new(&self.status).small().weak());
+                    ui.label(egui::RichText::new(&self.status).size(TEXT_CAPTION).weak());
                 }
             });
             return;
@@ -413,16 +451,24 @@ impl FileBrowser {
         // Header: path, dirty marker, save.
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "{}{}",
-                    path.display(),
-                    if self.dirty() { " ●" } else { "" }
-                ))
-                .small(),
+                egui::RichText::new(path.display().to_string()).size(TEXT_CAPTION),
             );
+            if self.dirty() {
+                status_dot(ui, warning_text(ui.visuals().dark_mode))
+                    .on_hover_text("有未儲存的編輯");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(self.dirty(), egui::Button::new("儲存 (Ctrl+S)"))
+                    .add_enabled(
+                        self.dirty(),
+                        egui::Button::new(icon_label_job(
+                            glyph::SAVE,
+                            "存",
+                            "儲存 (Ctrl+S)",
+                            TEXT_UI,
+                            ui.visuals().text_color(),
+                        )),
+                    )
                     .clicked()
                 {
                     self.save();
@@ -430,18 +476,28 @@ impl FileBrowser {
             });
         });
         if !self.status.is_empty() {
-            ui.label(egui::RichText::new(&self.status).small().weak());
+            ui.label(egui::RichText::new(&self.status).size(TEXT_CAPTION).weak());
         }
         ui.separator();
 
         // Conflict banner: never silently overwrite either side.
         if self.conflict {
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(90, 60, 20))
-                .corner_radius(8.0)
-                .inner_margin(10.0)
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(RADIUS_L)
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    warning_text(ui.visuals().dark_mode),
+                ))
+                .inner_margin(12.0)
                 .show(ui, |ui| {
-                    ui.label("⚠ 檔案已被外部（例如 agent）修改，而你也有未儲存的編輯。");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            icon_text(glyph::WARNING, "⚠")
+                                .color(warning_text(ui.visuals().dark_mode)),
+                        );
+                        ui.label("檔案已被外部（例如 agent）修改，而你也有未儲存的編輯。");
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("載入外部版本（捨棄我的編輯）").clicked() {
                             self.conflict = false;
@@ -459,13 +515,13 @@ impl FileBrowser {
                         }
                     });
                 });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
 
         if let Some(error) = &self.editor_error {
             ui.label(
                 egui::RichText::new(error)
-                    .color(egui::Color32::from_rgb(255, 180, 120)),
+                    .color(warning_text(ui.visuals().dark_mode)),
             );
             return;
         }

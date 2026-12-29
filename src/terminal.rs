@@ -23,6 +23,11 @@
 //! work fine. The Ctrl+C button therefore terminates and restarts the
 //! shell (labelled as such in the UI) instead of pretending to signal it.
 
+use crate::ui_theme::{
+    extreme_bg, glyph, hairline, icon_label_job, icon_text, strong_text, warning_text,
+    RADIUS_L,
+    TEXT_CAPTION, TEXT_UI,
+};
 use eframe::egui;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -207,27 +212,43 @@ impl Terminal {
         }
 
         ui.horizontal(|ui| {
+            ui.label(icon_text(glyph::COMMAND_PROMPT, "終"));
             ui.label(
-                egui::RichText::new(if self.shell_name.is_empty() {
+                strong_text(if self.shell_name.is_empty() {
                     "終端機".to_owned()
                 } else {
                     self.shell_name.clone()
                 })
-                .strong(),
+                .size(TEXT_UI),
             );
             ui.label(
                 egui::RichText::new(self.cwd.display().to_string())
-                    .small()
+                    .size(TEXT_CAPTION)
                     .weak(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("清除").clicked() {
+                if ui
+                    .button(icon_label_job(
+                        glyph::CLEAR,
+                        "清",
+                        "清除",
+                        TEXT_UI,
+                        ui.visuals().text_color(),
+                    ))
+                    .clicked()
+                {
                     self.output_lines.clear();
                     self.output_dirty = true;
                 }
                 if self.exit_status.is_none()
                     && ui
-                        .button("Ctrl+C（重啟 shell）")
+                        .button(icon_label_job(
+                            glyph::STOP,
+                            "停",
+                            "Ctrl+C（重啟 shell）",
+                            TEXT_UI,
+                            ui.visuals().text_color(),
+                        ))
                         .on_hover_text(
                             "管線終端無法送 SIGINT；按下會終止目前 shell 並在同一目錄重新啟動",
                         )
@@ -241,25 +262,46 @@ impl Terminal {
 
         let input_height = 34.0;
         let output_height = (ui.available_height() - input_height - 8.0).max(80.0);
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .max_height(output_height)
+        egui::Frame::new()
+            .fill(extreme_bg(ui.visuals().dark_mode))
+            .corner_radius(RADIUS_L)
+            .stroke(egui::Stroke::new(
+                1.0,
+                hairline(ui.visuals().dark_mode),
+            ))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.output_text).monospace())
-                        .selectable(true)
-                        .wrap(),
-                );
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .max_height((output_height - 16.0).max(64.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&self.output_text).monospace(),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
             });
 
         if let Some(status) = self.exit_status.clone() {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(&status)
-                        .color(egui::Color32::from_rgb(255, 170, 120)),
+                        .color(warning_text(ui.visuals().dark_mode)),
                 );
-                if ui.button("重新啟動").clicked() {
+                if ui
+                    .button(icon_label_job(
+                        glyph::REFRESH,
+                        "↻",
+                        "重新啟動",
+                        TEXT_UI,
+                        ui.visuals().text_color(),
+                    ))
+                    .clicked()
+                {
                     let cwd = self.cwd.clone();
                     self.start(cwd, ctx);
                 }
@@ -268,7 +310,7 @@ impl Terminal {
         }
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&self.prompt).monospace().strong());
+            ui.label(strong_text(self.prompt.clone()).size(TEXT_UI));
             // Reserve room for the 送出 button: desired_width(INFINITY)
             // makes the edit take the whole row and pushes the button
             // off-screen, leaving no clickable submit path.
@@ -278,7 +320,7 @@ impl Terminal {
                 - ui.spacing().item_spacing.x)
                 .max(80.0);
             let edit = egui::TextEdit::singleline(&mut self.input)
-                .hint_text("輸入指令，Enter 送出（↑/↓ 歷史）")
+                .hint_text("輸入指令，Enter 送出（上下鍵切換歷史）")
                 .desired_width(edit_width)
                 .font(egui::TextStyle::Monospace);
             let response = ui.add(edit);
@@ -298,7 +340,17 @@ impl Terminal {
             // either so Enter works regardless.
             let enter = (response.lost_focus() || response.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if enter || ui.button("送出").clicked() {
+            if enter
+                || ui
+                    .button(icon_label_job(
+                        glyph::SEND,
+                        "送",
+                        "送出",
+                        TEXT_UI,
+                        ui.visuals().text_color(),
+                    ))
+                    .clicked()
+            {
                 let line = std::mem::take(&mut self.input);
                 let trimmed = line.trim();
                 if !trimmed.is_empty()

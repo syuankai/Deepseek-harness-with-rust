@@ -15,6 +15,12 @@
 //!   (`dsh plugin --profile rust add|remove ...`) on a background thread,
 //!   with its output streamed into the page log.
 
+use crate::ui_theme::{
+    danger_text, glyph, hairline, icon_label_job, icon_text, open_url,
+    paint_top_highlight, strong_text, success_text,
+    warning_text,
+    RADIUS_L, TEXT_CAPTION, TEXT_TITLE, TEXT_UI,
+};
 use eframe::egui;
 use serde::Deserialize;
 use std::cmp::Ordering;
@@ -53,6 +59,20 @@ struct InstalledEntry {
     name: String,
     spec: String,
     is_bundle: bool,
+    /// The installed package's own manifest declares `dsh.client`:
+    /// it contributes UI to the official Web UI, so the sidebar lists
+    /// it as a launchable plugin entry.
+    has_client: bool,
+    /// Human name from the manifest (dsh.client / displayName), or
+    /// the package name when the manifest gives none.
+    display_name: String,
+}
+
+/// One installed plugin with a client UI, for the sidebar section.
+#[derive(Clone)]
+pub struct ClientPlugin {
+    pub name: String,
+    pub display_name: String,
 }
 
 #[derive(Clone, Default)]
@@ -676,6 +696,26 @@ fn profile_package_json() -> PathBuf {
         .join("package.json")
 }
 
+/// `dsh.client` in a package manifest -> Some(display name if the
+/// manifest gives one). `dsh.client: false`/absent -> None.
+fn manifest_client(manifest: &serde_json::Value) -> Option<Option<String>> {
+    let client = &manifest["dsh"]["client"];
+    if client.is_null() || client.as_bool() == Some(false) {
+        return None;
+    }
+    let display = [
+        client["displayName"].as_str(),
+        client["title"].as_str(),
+        client["name"].as_str(),
+        manifest["displayName"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|n| !n.trim().is_empty())
+    .map(str::to_owned);
+    Some(display)
+}
+
 fn read_installed() -> Result<Vec<InstalledEntry>, String> {
     let path = profile_package_json();
     let text = match std::fs::read_to_string(&path) {
@@ -700,6 +740,7 @@ fn read_installed() -> Result<Vec<InstalledEntry>, String> {
                 name: name.clone(),
                 spec: spec.as_str().unwrap_or_default().to_owned(),
                 is_bundle: bundles.contains(name),
+                ..Default::default()
             });
         }
     }
@@ -709,7 +750,29 @@ fn read_installed() -> Result<Vec<InstalledEntry>, String> {
                 name: bundle.clone(),
                 spec: String::new(),
                 is_bundle: true,
+                ..Default::default()
             });
+        }
+    }
+    // Manifest scan: a plugin with `dsh.client` in its own
+    // package.json (profile node_modules) renders UI in the official
+    // Web UI. Missing/unreadable manifests simply mean "no client
+    // entry" (bundles may resolve from the harness install itself).
+    let modules = crate::profile::profile_dir().join("node_modules");
+    for entry in &mut entries {
+        entry.display_name = entry.name.clone();
+        let manifest_path = modules.join(&entry.name).join("package.json");
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(display) = manifest_client(&manifest) {
+            entry.has_client = true;
+            if let Some(display) = display {
+                entry.display_name = display;
+            }
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -830,21 +893,6 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Page state
@@ -899,6 +947,9 @@ pub struct PluginPage {
 
     market_ensure_started: bool,
     market_status: String,
+    /// Last installed-list refresh; the sidebar polls this page so
+    /// plugin entries stay current without reading files per frame.
+    last_installed_refresh: Instant,
 }
 
 impl PluginPage {
@@ -927,6 +978,7 @@ impl PluginPage {
             log: Vec::new(),
             market_ensure_started: false,
             market_status: String::new(),
+            last_installed_refresh: Instant::now(),
         }
     }
 
@@ -990,12 +1042,41 @@ impl PluginPage {
             return;
         }
         self.installed_loading = true;
+        self.last_installed_refresh = Instant::now();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Event::Installed(read_installed()));
             ctx.request_repaint();
         });
+    }
+
+    /// Cheap per-frame poll for the sidebar: drain events, load the
+    /// installed list once, then re-read it at most every 30 s (and
+    /// immediately after an install/remove command finishes, via
+    /// poll_events). File IO stays on the refresh worker thread.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_events(ctx);
+        if !self.installed_loaded_once && !self.installed_loading {
+            self.refresh_installed(ctx);
+        } else if self.last_installed_refresh.elapsed() >= Duration::from_secs(30) {
+            self.refresh_installed(ctx);
+        }
+    }
+
+    /// Installed plugins that declare a client UI (`dsh.client`),
+    /// in installed-list order. The sidebar renders these; clicking
+    /// one opens the official Web UI, where the plugin's interface
+    /// actually renders (this app embeds no webview).
+    pub fn client_plugins(&self) -> Vec<ClientPlugin> {
+        self.installed
+            .iter()
+            .filter(|e| e.has_client)
+            .map(|e| ClientPlugin {
+                name: e.name.clone(),
+                display_name: e.display_name.clone(),
+            })
+            .collect()
     }
 
     /// Start streaming the catalog from scratch (any partial catalog
@@ -1060,11 +1141,11 @@ impl PluginPage {
                 Event::CommandDone { label, success } => {
                     self.running = None;
                     if success {
-                        self.log.push(format!("✓ {label} 完成"));
+                        self.log.push(format!("[完成] {label}"));
                         self.restart_needed = true;
                         refresh_after_command = true;
                     } else {
-                        self.log.push(format!("✕ {label} 失敗，看上方輸出"));
+                        self.log.push(format!("[失敗] {label}，看上方輸出"));
                     }
                 }
             }
@@ -1091,7 +1172,7 @@ impl PluginPage {
 
         // ---- source selector ----
         ui.horizontal(|ui| {
-            ui.heading("插件");
+            ui.label(strong_text("插件").size(TEXT_TITLE));
             ui.add_space(12.0);
             if ui
                 .selectable_label(self.source == Source::Installed, "已安裝")
@@ -1116,7 +1197,7 @@ impl PluginPage {
                 }
                 if let Some(running) = &self.running {
                     ui.spinner();
-                    ui.label(egui::RichText::new(running).small().weak());
+                    ui.label(egui::RichText::new(running).size(TEXT_CAPTION).weak());
                 }
             });
         });
@@ -1126,11 +1207,11 @@ impl PluginPage {
                 egui::RichText::new(
                     "尚未偵測到 DeepSeek Harness 後端：可以瀏覽，但安裝/移除需要後端 CLI。",
                 )
-                .color(egui::Color32::from_rgb(230, 190, 90)),
+                .color(warning_text(ui.visuals().dark_mode)),
             );
         }
         if !self.market_status.is_empty() {
-            ui.label(egui::RichText::new(&self.market_status).small().weak());
+            ui.label(egui::RichText::new(&self.market_status).size(TEXT_CAPTION).weak());
         }
         ui.separator();
 
@@ -1158,7 +1239,7 @@ impl PluginPage {
                 .id_salt("plugin-log")
                 .show(ui, |ui| {
                     for line in &self.log {
-                        ui.label(egui::RichText::new(line).small().monospace());
+                        ui.label(egui::RichText::new(line).size(TEXT_CAPTION).monospace());
                     }
                 });
         }
@@ -1175,13 +1256,13 @@ impl PluginPage {
                     ui.label(
                         egui::RichText::new(&confirm.command_display)
                             .monospace()
-                            .small(),
+                            .size(TEXT_CAPTION),
                     );
                     ui.label(
                         egui::RichText::new(
                             "插件是第三方程式碼，會以你的權限執行。",
                         )
-                        .small()
+                        .size(TEXT_CAPTION)
                         .weak(),
                     );
                     ui.add_space(8.0);
@@ -1221,10 +1302,19 @@ impl PluginPage {
                     "來源：{}",
                     profile_package_json().display()
                 ))
-                .small()
+                .size(TEXT_CAPTION)
                 .weak(),
             );
-            if ui.button("重新整理").clicked() {
+            if ui
+                .button(icon_label_job(
+                    glyph::REFRESH,
+                    "↻",
+                    "重新整理",
+                    TEXT_UI,
+                    ui.visuals().text_color(),
+                ))
+                .clicked()
+            {
                 self.refresh_installed(ctx);
             }
             if self.installed_loading {
@@ -1233,7 +1323,7 @@ impl PluginPage {
         });
         if let Some(error) = &self.installed_error {
             ui.label(
-                egui::RichText::new(error).color(egui::Color32::from_rgb(255, 130, 130)),
+                egui::RichText::new(error).color(danger_text(ui.visuals().dark_mode)),
             );
         }
         if self.installed.is_empty() && !self.installed_loading {
@@ -1245,19 +1335,32 @@ impl PluginPage {
             .show(ui, |ui| {
                 for entry in &self.installed {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&entry.name).strong());
+                        ui.label(strong_text(entry.name.clone()).size(TEXT_UI));
+                        if entry.has_client {
+                            ui.label(icon_text(glyph::PUZZLE, "插"))
+                                .on_hover_text("有介面（dsh.client），在官方 Web UI 渲染");
+                        }
                         if entry.is_bundle {
-                            ui.label(egui::RichText::new("[bundle]").small().weak());
+                            ui.label(egui::RichText::new("[bundle]").size(TEXT_CAPTION).weak());
                         }
                         if !entry.spec.is_empty() {
-                            ui.label(egui::RichText::new(&entry.spec).small().weak());
+                            ui.label(egui::RichText::new(&entry.spec).size(TEXT_CAPTION).weak());
                         }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 let enabled = backend.is_some() && self.running.is_none();
                                 if ui
-                                    .add_enabled(enabled, egui::Button::new("移除"))
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(icon_label_job(
+                                            glyph::DELETE,
+                                            "刪",
+                                            "移除",
+                                            TEXT_UI,
+                                            ui.visuals().text_color(),
+                                        )),
+                                    )
                                     .clicked()
                                 {
                                     remove = Some(entry.name.clone());
@@ -1345,7 +1448,7 @@ impl PluginPage {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(&error)
-                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                        .color(danger_text(ui.visuals().dark_mode)),
                 );
                 if ui.button("重試").clicked() {
                     // Clears the partial catalog and refetches.
@@ -1358,7 +1461,7 @@ impl PluginPage {
                         "以下為中斷前已載入的 {} 個插件",
                         self.catalog.len()
                     ))
-                    .small()
+                    .size(TEXT_CAPTION)
                     .weak(),
                 );
             }
@@ -1377,7 +1480,7 @@ impl PluginPage {
 
         let mut search_changed = false;
         ui.horizontal(|ui| {
-            ui.label("搜尋");
+            ui.label(icon_text(glyph::SEARCH, "搜"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.search)
@@ -1391,7 +1494,7 @@ impl PluginPage {
             if !dsh_version.is_empty() {
                 ui.label(
                     egui::RichText::new(format!("相容於 dsh {dsh_version}"))
-                        .small()
+                        .size(TEXT_CAPTION)
                         .weak(),
                 );
             }
@@ -1404,7 +1507,7 @@ impl PluginPage {
                 egui::RichText::new(
                     "尚未取得 harness 版本，無法判斷插件相容性，因此不列出插件。",
                 )
-                .color(egui::Color32::from_rgb(230, 190, 90)),
+                .color(warning_text(ui.visuals().dark_mode)),
             );
             return;
         }
@@ -1426,7 +1529,7 @@ impl PluginPage {
                     filtered.len().min(visible_count)
                 )
             })
-            .small()
+            .size(TEXT_CAPTION)
             .weak(),
         );
 
@@ -1442,34 +1545,39 @@ impl PluginPage {
                     let plugin = &catalog[plugin_idx];
                     let version = &plugin.versions[version_idx];
                     let installed = self.installed_names.contains(&plugin.name);
-                    egui::Frame::new()
+                    let card = egui::Frame::new()
                         .fill(ui.visuals().faint_bg_color)
-                        .corner_radius(10.0)
-                        .inner_margin(10.0)
+                        .corner_radius(RADIUS_L)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            hairline(ui.visuals().dark_mode),
+                        ))
+                        .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .link(egui::RichText::new(&plugin.title).strong())
+                                    .link(strong_text(plugin.title.clone()).size(TEXT_UI))
                                     .clicked()
                                 {
                                     open_detail = Some(plugin_idx);
                                 }
                                 if plugin.github_stars > 0 {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "★ {}",
-                                            plugin.github_stars
-                                        ))
-                                        .small()
-                                        .weak(),
-                                    );
+                                    ui.label(icon_label_job(
+                                        glyph::FAVORITE_STAR,
+                                        "星",
+                                        &plugin.github_stars.to_string(),
+                                        TEXT_CAPTION,
+                                        ui.visuals().weak_text_color(),
+                                    ));
                                 }
                                 if installed {
-                                    ui.label(
-                                        egui::RichText::new("已安裝")
-                                            .small()
-                                            .color(egui::Color32::from_rgb(90, 200, 120)),
-                                    );
+                                    ui.label(icon_label_job(
+                                        glyph::CHECK,
+                                        "✓",
+                                        "已安裝",
+                                        TEXT_CAPTION,
+                                        success_text(ui.visuals().dark_mode),
+                                    ));
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1493,7 +1601,7 @@ impl PluginPage {
                                 );
                             });
                             ui.label(
-                                egui::RichText::new(&plugin.name).small().weak(),
+                                egui::RichText::new(&plugin.name).size(TEXT_CAPTION).weak(),
                             );
                             if !plugin.description.is_empty() {
                                 let desc: String =
@@ -1501,6 +1609,12 @@ impl PluginPage {
                                 ui.label(desc);
                             }
                         });
+                    paint_top_highlight(
+                        ui.painter(),
+                        card.response.rect,
+                        RADIUS_L,
+                        ui.visuals().dark_mode,
+                    );
                     ui.add_space(8.0);
                 }
                 if filtered_len > visible_count
@@ -1533,7 +1647,16 @@ impl PluginPage {
         dsh_version: &str,
         plugin_idx: usize,
     ) {
-        if ui.button("← 返回列表").clicked() {
+        if ui
+            .button(icon_label_job(
+                glyph::BACK,
+                "←",
+                "返回列表",
+                TEXT_UI,
+                ui.visuals().text_color(),
+            ))
+            .clicked()
+        {
             self.detail = None;
             return;
         }
@@ -1547,13 +1670,19 @@ impl PluginPage {
         egui::ScrollArea::vertical()
             .id_salt("plugin-detail")
             .show(ui, |ui| {
-                ui.heading(&plugin.title);
-                ui.label(egui::RichText::new(&plugin.name).weak());
+                ui.label(strong_text(plugin.title.clone()).size(TEXT_TITLE));
+                ui.label(egui::RichText::new(&plugin.name).size(TEXT_CAPTION).color(crate::ui_theme::text_tertiary(ui.visuals().dark_mode)));
                 if !plugin.author.is_empty() {
                     ui.label(format!("作者：{}", plugin.author));
                 }
                 if plugin.github_stars > 0 {
-                    ui.label(format!("★ {}", plugin.github_stars));
+                    ui.label(icon_label_job(
+                    glyph::FAVORITE_STAR,
+                    "星",
+                    &plugin.github_stars.to_string(),
+                    TEXT_UI,
+                    ui.visuals().text_color(),
+                ));
                 }
                 if !plugin.category.is_empty() {
                     ui.label(format!("分類：{}", plugin.category));
@@ -1561,14 +1690,14 @@ impl PluginPage {
                 if installed {
                     ui.label(
                         egui::RichText::new("已安裝在 rust profile")
-                            .color(egui::Color32::from_rgb(90, 200, 120)),
+                            .color(success_text(ui.visuals().dark_mode)),
                     );
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 if !plugin.description.is_empty() {
                     ui.label(&plugin.description);
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 if !plugin.homepage.is_empty()
                     && ui.link(format!("首頁：{}", plugin.homepage)).clicked()
                 {
@@ -1583,7 +1712,7 @@ impl PluginPage {
                 }
 
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new("版本").strong());
+                ui.label(strong_text("版本").size(TEXT_UI));
                 let recommended = if dsh_version.is_empty() {
                     None
                 } else {
@@ -1598,23 +1727,23 @@ impl PluginPage {
                         if Some(i) == recommended {
                             ui.label(
                                 egui::RichText::new("推薦")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(90, 200, 120)),
+                                    .size(TEXT_CAPTION)
+                                    .color(success_text(ui.visuals().dark_mode)),
                             );
                         }
                         if dsh_version.is_empty() {
-                            ui.label(egui::RichText::new("相容性未知").small().weak());
+                            ui.label(egui::RichText::new("相容性未知").size(TEXT_CAPTION).weak());
                         } else if compatible {
                             ui.label(
                                 egui::RichText::new("相容")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(90, 200, 120)),
+                                    .size(TEXT_CAPTION)
+                                    .color(success_text(ui.visuals().dark_mode)),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new("不相容")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 130, 130)),
+                                    .size(TEXT_CAPTION)
+                                    .color(danger_text(ui.visuals().dark_mode)),
                             );
                         }
                         if !version.engines_dsh.is_empty() {
@@ -1623,7 +1752,7 @@ impl PluginPage {
                                     "engines.dsh: {}",
                                     version.engines_dsh
                                 ))
-                                .small()
+                                .size(TEXT_CAPTION)
                                 .weak(),
                             );
                         }
@@ -1913,7 +2042,8 @@ pub fn satisfies(version: &str, range: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        convert_plugin, fetch_catalog_streaming, satisfies, CatalogScanner, RawPlugin,
+        convert_plugin, fetch_catalog_streaming, manifest_client, satisfies,
+        CatalogScanner, RawPlugin,
     };
 
     /// Real dsh-market catalog: streamed fetch + parse + compatibility
@@ -2050,5 +2180,27 @@ mod tests {
         assert!(satisfies("1.0.0-alpha.2", ">1.0.0-alpha.1"));
         assert!(satisfies("1.0.0-alpha.beta", ">1.0.0-alpha.1"));
         assert!(!satisfies("1.0.0-alpha", ">=1.0.0"));
+    }
+    #[test]
+    fn manifest_client_detection() {
+        // Object form with a display name.
+        assert_eq!(
+            manifest_client(&serde_json::json!({
+                "name": "dshmarket",
+                "dsh": {"client": {"displayName": "插件市場"}}
+            })),
+            Some(Some("插件市場".to_owned()))
+        );
+        // Boolean true: client UI, no display name given.
+        assert_eq!(
+            manifest_client(&serde_json::json!({"dsh": {"client": true}})),
+            Some(None)
+        );
+        // Absent / false: no sidebar entry.
+        assert_eq!(manifest_client(&serde_json::json!({"name": "x"})), None);
+        assert_eq!(
+            manifest_client(&serde_json::json!({"dsh": {"client": false}})),
+            None
+        );
     }
 }

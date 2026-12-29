@@ -20,9 +20,11 @@ mod acp;
 mod config;
 mod detect;
 mod files;
+mod markdown;
 mod plugins;
 mod profile;
 mod terminal;
+mod ui_theme;
 
 use acp::{AcpClient, BackendEvent};
 use config::Config;
@@ -31,26 +33,14 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use ui_theme::*;
 
 const INSTALL_URL: &str = "https://deepseek.com/en/harness";
 /// Cap rendered history; older messages stay in the backend session log.
 const MAX_RENDERED_MESSAGES: usize = 200;
 
-// ---- Fluent 2 design tokens ----
-// Corner-radius ladder (Microsoft Fluent 2): small controls 4,
-// buttons/cards/inputs 8, menus/popovers 12, modals/composer 16,
-// pills fully round (egui clamps the radius to half the rect size).
-const RADIUS_S: f32 = 4.0;
-const RADIUS_M: f32 = 8.0;
-const RADIUS_L: f32 = 12.0;
-const RADIUS_XL: f32 = 16.0;
-const RADIUS_PILL: f32 = 100.0;
-// Spacing scale (4px grid).
-const SPACE_XS: f32 = 4.0;
-const SPACE_S: f32 = 8.0;
-const SPACE_M: f32 = 12.0;
-const SPACE_L: f32 = 16.0;
-const SPACE_XL: f32 = 24.0;
+// Design tokens (palette, radius/spacing/type ladders, elevation,
+// icon + semibold helpers) live in ui_theme, shared by all modules.
 // Motion: Fluent transitions run 100-300ms ease-out. Hover is the
 // fastest, sidebar/modal/menu moves sit in the 200-250ms band.
 const ANIM_PRESS: f32 = 0.10;
@@ -335,12 +325,32 @@ enum AppEvent {
     FilesPicked(Vec<PathBuf>),
     WorkspacePicked(PathBuf),
     UpdateChecked(Result<UpdateInfo, String>),
+    /// Streaming progress of the installer download (bytes so far,
+    /// total bytes; total is 0 when neither the release asset nor
+    /// the HTTP response named a size).
+    UpdateDownloadProgress { downloaded: u64, total: u64 },
+    /// Installer download finished: path of the downloaded
+    /// *-Setup.exe in the temp folder, or the real error.
+    UpdateDownloaded(Result<PathBuf, String>),
 }
 
+#[derive(Clone)]
 struct UpdateInfo {
     tag: String,
     url: String,
     newer: bool,
+    /// The release's *-Setup.exe asset, when it has one.
+    setup: Option<SetupAsset>,
+}
+
+/// One downloadable installer asset from a GitHub release
+/// (`DeepseekHarnessRust-<version>-Setup.exe`, see
+/// docs/workflow-build.yml / installer/deepseek-harness-rust.iss).
+#[derive(Clone)]
+struct SetupAsset {
+    name: String,
+    download_url: String,
+    size: u64,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -355,6 +365,35 @@ enum UpdateState {
     Idle,
     Checking,
     Done(Result<UpdateInfo, String>),
+}
+
+/// Download/install half of the update flow, driven by the
+/// 「下載並更新」 / 「立即安裝並重新啟動」 buttons in Settings → About.
+/// (`Installing` is only constructed on Windows.)
+#[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum UpdateDownloadState {
+    Idle,
+    Downloading { downloaded: u64, total: u64 },
+    /// Installer downloaded to this temp path, ready to run.
+    Downloaded(PathBuf),
+    /// Real error, shown verbatim with a retry button. `downloaded`
+    /// keeps the installer path when only launching it failed, so
+    /// the retry re-runs the installer instead of re-downloading.
+    Failed {
+        message: String,
+        downloaded: Option<PathBuf>,
+    },
+    /// Installer launched; the app is closing so it can replace
+    /// the running exe.
+    Installing,
+}
+
+/// A clicked update button, executed after the settings card.
+enum UpdateAction {
+    Check,
+    Download,
+    Install(PathBuf),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -433,6 +472,8 @@ struct App {
     web_url: Option<String>,
     conversation_search: String,
     focus_search: bool,
+    search_focused: bool,
+    composer_focused: bool,
     effort_drag: Option<f32>,
     // model menu (model + reasoning + plugin options in one popup)
     model_menu_open: bool,
@@ -450,6 +491,7 @@ struct App {
     settings_open: bool,
     settings_tab: SettingsTab,
     update_state: UpdateState,
+    update_download: UpdateDownloadState,
     /// Renderer this process actually started with (config may differ
     /// after the user changes it; that takes effect on restart).
     startup_renderer: String,
@@ -501,6 +543,8 @@ impl App {
             web_url: None,
             conversation_search: String::new(),
             focus_search: false,
+            search_focused: false,
+            composer_focused: false,
             effort_drag: None,
             model_menu_open: false,
             model_menu_section: None,
@@ -516,6 +560,7 @@ impl App {
             settings_open: false,
             settings_tab: SettingsTab::General,
             update_state: UpdateState::Idle,
+            update_download: UpdateDownloadState::Idle,
         }
     }
 
@@ -715,6 +760,26 @@ impl App {
                 }
                 AppEvent::UpdateChecked(result) => {
                     self.update_state = UpdateState::Done(result);
+                }
+                AppEvent::UpdateDownloadProgress { downloaded, total } => {
+                    if matches!(
+                        self.update_download,
+                        UpdateDownloadState::Downloading { .. }
+                    ) {
+                        self.update_download = UpdateDownloadState::Downloading {
+                            downloaded,
+                            total,
+                        };
+                    }
+                }
+                AppEvent::UpdateDownloaded(result) => {
+                    self.update_download = match result {
+                        Ok(path) => UpdateDownloadState::Downloaded(path),
+                        Err(message) => UpdateDownloadState::Failed {
+                            message,
+                            downloaded: None,
+                        },
+                    };
                 }
                 AppEvent::WorkspacePicked(path) => {
                     if let Some(browser) = &mut self.file_browser {
@@ -1222,11 +1287,7 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
         }
         if press_t > 0.01 {
-            painter.rect_filled(
-                rect,
-                RADIUS_M,
-                with_alpha(row_selected(dark), press_t),
-            );
+            painter.rect_filled(rect, RADIUS_M, with_alpha(row_press(dark), press_t));
         }
     }
     if selected {
@@ -1235,27 +1296,27 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             egui::pos2(rect.min.x - 6.0, rect.center().y - 14.0),
             egui::vec2(3.5, 28.0),
         );
-        painter.rect_filled(bar, RADIUS_PILL, egui::Color32::from_rgb(80, 170, 255));
+        painter.rect_filled(bar, RADIUS_PILL, accent_text(dark));
     }
     let color = if selected {
-        text_primary(ui.visuals().dark_mode)
+        text_primary(dark)
     } else {
-        text_secondary(ui.visuals().dark_mode)
+        // Hover also lifts the glyph colour, not just the fill.
+        lerp_color(text_secondary(dark), text_primary(dark), hover_t)
     };
-    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
-        // Segoe Fluent Icons codepoints (Microsoft glyph catalog).
+    if icons_ready() {
         let glyph = match icon {
-            RailIcon::Chat => "\u{E8F2}",     // ChatBubbles
-            RailIcon::Puzzle => "\u{EA86}",   // Puzzle
-            RailIcon::Folder => "\u{E8B7}",   // Folder
-            RailIcon::Terminal => "\u{E756}", // CommandPrompt
-            RailIcon::Gear => "\u{E713}",     // Settings
+            RailIcon::Chat => glyph::CHAT,
+            RailIcon::Puzzle => glyph::PUZZLE,
+            RailIcon::Folder => glyph::FOLDER,
+            RailIcon::Terminal => glyph::COMMAND_PROMPT,
+            RailIcon::Gear => glyph::SETTINGS,
         };
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             glyph,
-            egui::FontId::new(21.0, egui::FontFamily::Name("icons".into())),
+            egui::FontId::new(20.0, icon_family()),
             color,
         );
         return response.on_hover_text(tip).clicked();
@@ -1332,25 +1393,34 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
     response.on_hover_text(tip).clicked()
 }
 
-/// Dark theme tuned to sit next to the icon rail: deep panels,
-/// soft rounding, one blue accent.
-fn polished_visuals() -> egui::Visuals {
-    // Fluent dark: near-black layered surfaces, hairline strokes,
-    // one accent blue (#4CC2FF family), Fluent radius ladder.
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = egui::Color32::from_rgb(28, 28, 28);
-    v.window_fill = egui::Color32::from_rgb(36, 36, 36);
-    v.window_corner_radius = egui::CornerRadius::same(RADIUS_XL as u8);
+/// Fluent visuals from the ui_theme palette: blue-grey layered
+/// surfaces, translucent hairlines, alpha state overlays, one
+/// accent, e2 popup / e3 window shadows.
+fn fluent_visuals(dark: bool) -> egui::Visuals {
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = canvas_bg(dark);
+    v.window_fill = overlay_bg(dark);
+    v.window_corner_radius = egui::CornerRadius::same(RADIUS_MODAL as u8);
     v.menu_corner_radius = egui::CornerRadius::same(RADIUS_L as u8);
-    v.popup_shadow = soft_shadow(true);
-    v.window_shadow = soft_shadow(true);
-    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 58, 58));
-    v.faint_bg_color = egui::Color32::from_rgb(43, 43, 43);
-    v.extreme_bg_color = egui::Color32::from_rgb(18, 18, 18);
-    v.selection.bg_fill = egui::Color32::from_rgb(38, 84, 124);
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT;
-    let hairline = egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 58, 58));
+    v.popup_shadow = elevation(dark, 2, 1.0);
+    v.window_shadow = elevation(dark, 3, 1.0);
+    v.window_stroke = egui::Stroke::new(1.0, hairline_strong(dark));
+    v.faint_bg_color = faint_bg(dark);
+    v.extreme_bg_color = extreme_bg(dark);
+    v.text_edit_bg_color = Some(extreme_bg(dark));
+    v.selection.bg_fill = selection_tint(dark);
+    v.selection.stroke = egui::Stroke::new(1.0, accent_text(dark));
+    v.hyperlink_color = accent_text(dark);
+    v.weak_text_color = Some(text_tertiary(dark));
+    v.warn_fg_color = warning_text(dark);
+    v.error_fg_color = danger_text(dark);
+    v.code.bg_color = faint_bg(dark);
+    v.code.text_color = Some(text_secondary(dark));
+    let stroke = egui::Stroke::new(1.0, hairline(dark));
     for widget in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -1358,121 +1428,44 @@ fn polished_visuals() -> egui::Visuals {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(RADIUS_M as u8);
-        widget.bg_stroke = hairline;
+        widget.corner_radius = egui::CornerRadius::same(RADIUS_CONTROL as u8);
+        widget.bg_stroke = stroke;
+        widget.fg_stroke = egui::Stroke::new(1.0, text_primary(dark));
     }
-    // Fluent state ladder: rest -> hover a step lighter -> press
-    // accent, deepened; open (menu shown) sits between rest/hover.
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(45, 45, 45);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 58, 58);
-    v.widgets.open.bg_fill = egui::Color32::from_rgb(52, 52, 52);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(32, 72, 108);
-    v.widgets.noninteractive.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 230, 230));
-    v.widgets.hovered.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 245, 245));
-    v.widgets.active.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::WHITE);
+    // Alpha state ladder over any surface: rest faint, hover /
+    // open a step stronger, press the selection tint.
+    v.widgets.inactive.bg_fill = row_hover(dark);
+    v.widgets.hovered.bg_fill = row_selected(dark);
+    v.widgets.open.bg_fill = row_selected(dark);
+    v.widgets.active.bg_fill = selection_tint(dark);
+    v.widgets.noninteractive.bg_fill = egui::Color32::TRANSPARENT;
     v
 }
 
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 194, 255);
-
-fn sidebar_bg(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(21, 21, 21)
-    } else {
-        egui::Color32::from_rgb(238, 238, 238)
-    }
+fn polished_visuals() -> egui::Visuals {
+    fluent_visuals(true)
 }
 
-fn row_selected(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(51, 51, 51)
-    } else {
-        egui::Color32::from_rgb(216, 216, 216)
-    }
-}
-
-fn row_hover(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(41, 41, 41)
-    } else {
-        egui::Color32::from_rgb(226, 226, 226)
-    }
-}
-
-fn text_primary(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(245, 245, 245)
-    } else {
-        egui::Color32::from_rgb(28, 28, 28)
-    }
-}
-
-fn text_secondary(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(190, 190, 190)
-    } else {
-        egui::Color32::from_rgb(90, 90, 90)
-    }
-}
-
-fn hairline(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(62, 62, 62)
-    } else {
-        egui::Color32::from_rgb(208, 208, 208)
-    }
-}
-
-/// Raised card surface (composer, menus, modals).
-fn card_bg(dark: bool) -> egui::Color32 {
-    if dark {
-        egui::Color32::from_rgb(43, 43, 43)
-    } else {
-        egui::Color32::from_rgb(255, 255, 255)
-    }
-}
-
-/// Soft Fluent drop shadow for floating surfaces.
-fn soft_shadow(dark: bool) -> egui::Shadow {
-    soft_shadow_alpha(dark, 1.0)
-}
-
-/// soft_shadow scaled by a fade-in factor (0..=1).
-fn soft_shadow_alpha(dark: bool, t: f32) -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 6],
-        blur: 24,
-        spread: 0,
-        color: egui::Color32::from_rgba_unmultiplied(
-            0,
-            0,
-            0,
-            ((if dark { 110.0 } else { 48.0 }) * t.clamp(0.0, 1.0)) as u8,
-        ),
-    }
-}
-
-/// Color with its alpha scaled by a fade factor (0..=1), for
-/// surfaces painted before Ui::set_opacity can reach them
-/// (window/popup frames, modal backdrop).
-fn with_alpha(color: egui::Color32, t: f32) -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (color.a() as f32 * t.clamp(0.0, 1.0)) as u8,
-    )
+fn light_visuals() -> egui::Visuals {
+    fluent_visuals(false)
 }
 
 /// One row of the model menu: label left, current value + chevron
 /// right (official style), hover reveal. Returns true when clicked.
 fn menu_row(ui: &mut egui::Ui, label: &str, value: &str, chevron: bool) -> bool {
+    menu_row_icon(ui, None, label, value, chevron)
+}
+
+fn menu_row_icon(
+    ui: &mut egui::Ui,
+    icon: Option<(&str, &str)>,
+    label: &str,
+    value: &str,
+    chevron: bool,
+) -> bool {
     let width = ui.available_width();
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, MENU_ROW_HEIGHT), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
     let hover_t = animate_bool(
         ui.ctx(),
@@ -1491,30 +1484,41 @@ fn menu_row(ui: &mut egui::Ui, label: &str, value: &str, chevron: bool) -> bool 
             .rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
     }
     if press_t > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            RADIUS_M,
-            with_alpha(row_selected(dark), press_t),
-        );
+        ui.painter()
+            .rect_filled(rect, RADIUS_M, with_alpha(row_press(dark), press_t));
     }
     let painter = ui.painter();
+    let label_color = lerp_color(text_secondary(dark), text_primary(dark), hover_t);
+    let mut label_x = rect.min.x + SPACE_M;
+    if let Some((glyph, fallback)) = icon {
+        paint_icon(
+            painter,
+            egui::pos2(label_x + 8.0, rect.center().y),
+            glyph,
+            fallback,
+            16.0,
+            label_color,
+        );
+        label_x += 24.0;
+    }
     painter.text(
-        egui::pos2(rect.min.x + 14.0, rect.center().y),
+        egui::pos2(label_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(15.0),
-        text_primary(dark),
+        egui::FontId::proportional(TEXT_UI),
+        label_color,
     );
-    let mut right = rect.max.x - 14.0;
+    let mut right = rect.max.x - SPACE_M;
     if chevron {
-        painter.text(
-            egui::pos2(right, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
+        paint_icon(
+            painter,
+            egui::pos2(right - 6.0, rect.center().y),
+            glyph::CHEVRON_RIGHT,
             "›",
-            egui::FontId::proportional(18.0),
-            text_secondary(dark),
+            14.0,
+            text_tertiary(dark),
         );
-        right -= 18.0;
+        right -= 20.0;
     }
     if !value.is_empty() {
         // Truncate long values so the row never overflows the menu.
@@ -1527,52 +1531,11 @@ fn menu_row(ui: &mut egui::Ui, label: &str, value: &str, chevron: bool) -> bool 
             egui::pos2(right, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             shown,
-            egui::FontId::proportional(14.0),
-            text_secondary(dark),
+            egui::FontId::proportional(TEXT_CAPTION),
+            text_tertiary(dark),
         );
     }
     response.clicked()
-}
-
-/// Fluent light theme: layered near-white surfaces, same accent/rounding.
-fn light_visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::light();
-    v.panel_fill = egui::Color32::from_rgb(243, 243, 243);
-    v.window_fill = egui::Color32::from_rgb(250, 250, 250);
-    v.window_corner_radius = egui::CornerRadius::same(RADIUS_XL as u8);
-    v.menu_corner_radius = egui::CornerRadius::same(RADIUS_L as u8);
-    v.popup_shadow = soft_shadow(false);
-    v.window_shadow = soft_shadow(false);
-    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(208, 208, 208));
-    v.faint_bg_color = egui::Color32::from_rgb(235, 235, 235);
-    v.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
-    v.selection.bg_fill = egui::Color32::from_rgb(178, 218, 248);
-    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 95, 184));
-    v.hyperlink_color = egui::Color32::from_rgb(0, 95, 184);
-    let hairline = egui::Stroke::new(1.0, egui::Color32::from_rgb(208, 208, 208));
-    for widget in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        widget.corner_radius = egui::CornerRadius::same(RADIUS_M as u8);
-        widget.bg_stroke = hairline;
-    }
-    // Same ladder as dark, mirrored: hover a step darker (more
-    // contrast on light), press accent deepened, open in between.
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(232, 232, 232);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 220, 220);
-    v.widgets.open.bg_fill = egui::Color32::from_rgb(226, 226, 226);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(160, 205, 240);
-    v.widgets.noninteractive.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(28, 28, 28));
-    v.widgets.hovered.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(20, 20, 20));
-    v.widgets.active.fg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 60, 120));
-    v
 }
 
 /// Resolve the config theme choice ("dark" / "light" / "system").
@@ -1646,36 +1609,47 @@ fn fade_toggle(
     }
 }
 
-/// Per-channel color interpolation for hover/press transitions.
-fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    egui::Color32::from_rgba_unmultiplied(
-        ch(a.r(), b.r()),
-        ch(a.g(), b.g()),
-        ch(a.b(), b.b()),
-        ch(a.a(), b.a()),
-    )
-}
-
-/// Small rounded badge like the official HARNESS / 預覽版 tags.
+/// Small rounded badge like the official HARNESS / 預覽版 tags:
+/// selection tint under accent text.
 fn badge(ui: &mut egui::Ui, text: &str) {
+    let dark = ui.visuals().dark_mode;
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(38, 64, 92))
+        .fill(selection_tint(dark))
         .corner_radius(RADIUS_S)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.label(
-                egui::RichText::new(text)
-                    .size(10.0)
-                    .strong()
-                    .color(egui::Color32::from_rgb(170, 216, 255)),
+                strong_text(text.to_owned())
+                    .size(TEXT_MICRO)
+                    .color(accent_text(dark)),
             );
         });
 }
 
+/// Truncate by approximate pixel width (CJK ~1em, ASCII ~0.55em)
+/// so long Chinese plugin/conversation names cannot overflow rows.
+fn truncate_to_width(text: &str, max_px: f32, font_size: f32) -> String {
+    let mut width = 0.0;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = if (ch as u32) >= 0x2E80 {
+            font_size
+        } else {
+            font_size * 0.55
+        };
+        if width + w > max_px {
+            out.push('…');
+            return out;
+        }
+        width += w;
+        out.push(ch);
+    }
+    out
+}
+
 /// Full-width navigation row (icon + label), Fluent reveal style:
-/// rounded fill on hover, stronger fill + accent bar when selected.
+/// alpha overlay on hover/press, selected overlay + accent bar +
+/// semibold label. Alignment: icon centred at +18, label at +36.
 fn nav_row(
     ui: &mut egui::Ui,
     glyph: &str,
@@ -1683,85 +1657,82 @@ fn nav_row(
     label: &str,
     selected: bool,
 ) -> bool {
+    nav_row_enabled(ui, glyph, fallback, label, selected, true, None)
+}
+
+fn nav_row_enabled(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    fallback: &str,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tip: Option<&str>,
+) -> bool {
     let width = ui.available_width();
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, NAV_ROW_HEIGHT), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
     let hover_t = animate_bool(
         ui.ctx(),
         egui::Id::unique(("nav_hover", label)),
-        response.hovered() && !selected,
+        enabled && response.hovered() && !selected,
         ANIM_FAST,
     );
     let press_t = animate_bool(
         ui.ctx(),
         egui::Id::unique(("nav_press", label)),
-        response.is_pointer_button_down_on() && !selected,
+        enabled && response.is_pointer_button_down_on() && !selected,
         ANIM_PRESS,
     );
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, RADIUS_M, row_selected(dark));
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 2.0, rect.center().y - 11.0),
-            egui::vec2(3.5, 22.0),
+            egui::pos2(rect.min.x + 2.0, rect.center().y - 10.0),
+            egui::vec2(3.0, 20.0),
         );
-        painter.rect_filled(bar, RADIUS_PILL, ACCENT);
+        painter.rect_filled(bar, RADIUS_PILL, accent_text(dark));
     } else {
         if hover_t > 0.01 {
             painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
         }
-        // Pressed gets the selected-strength fill, eased in/out:
-        // Fluent press is one step stronger than hover.
         if press_t > 0.01 {
-            painter.rect_filled(
-                rect,
-                RADIUS_M,
-                with_alpha(row_selected(dark), press_t),
-            );
+            painter.rect_filled(rect, RADIUS_M, with_alpha(row_press(dark), press_t));
         }
     }
-    let color = if selected {
+    let color = if !enabled {
+        text_tertiary(dark)
+    } else if selected {
         text_primary(dark)
     } else {
-        text_secondary(dark)
+        lerp_color(text_secondary(dark), text_primary(dark), hover_t)
     };
-    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
-        painter.text(
-            egui::pos2(rect.min.x + 22.0, rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            egui::FontId::new(17.0, egui::FontFamily::Name("icons".into())),
-            color,
-        );
-    } else {
-        painter.text(
-            egui::pos2(rect.min.x + 22.0, rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            fallback,
-            egui::FontId::proportional(14.0),
-            color,
-        );
-    }
-    painter.text(
-        egui::pos2(rect.min.x + 44.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(14.5),
+    paint_icon(
+        painter,
+        egui::pos2(rect.min.x + 18.0, rect.center().y),
+        glyph,
+        fallback,
+        16.0,
         color,
     );
-    response.clicked()
-}
-
-/// RichText in the Segoe icon font when available, else fallback text.
-fn icon_text(glyph: &str, fallback: &str) -> egui::RichText {
-    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
-        egui::RichText::new(glyph)
-            .family(egui::FontFamily::Name("icons".into()))
-            .size(16.0)
-    } else {
-        egui::RichText::new(fallback)
-    }
+    let shown = truncate_to_width(label, (width - 48.0).max(32.0), TEXT_UI);
+    painter.text(
+        egui::pos2(rect.min.x + 36.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown,
+        if selected {
+            strong_font_id(TEXT_UI)
+        } else {
+            egui::FontId::proportional(TEXT_UI)
+        },
+        color,
+    );
+    let response = match tip {
+        Some(tip) => response.on_hover_text(tip),
+        None => response,
+    };
+    enabled && response.clicked()
 }
 
 /// Self-drawn circular composer button (+ / stop / send). Unlike an
@@ -1780,7 +1751,7 @@ fn circle_button(
     tip: &str,
 ) -> bool {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(CIRCLE_BUTTON, CIRCLE_BUTTON), egui::Sense::click());
     let hover_t = animate_bool(
         ui.ctx(),
         egui::Id::unique(("circle_hover", tip)),
@@ -1793,26 +1764,36 @@ fn circle_button(
         enabled && response.is_pointer_button_down_on(),
         ANIM_PRESS,
     );
-    let radius = 17.0 * (1.0 + 0.03 * hover_t - 0.10 * press_t);
-    let base = if enabled { fill } else { with_alpha(fill, 0.35) };
-    let color = lerp_color(
-        lerp_color(base, egui::Color32::WHITE, 0.14 * hover_t),
-        egui::Color32::BLACK,
-        0.12 * press_t,
-    );
+    let radius = (CIRCLE_BUTTON / 2.0) * (1.0 + 0.03 * hover_t - 0.10 * press_t);
+    let dark = ui.visuals().dark_mode;
+    // Disabled is a neutral faint disc, not a washed-out accent.
+    let base = if enabled { fill } else { faint_bg(dark) };
+    let color = if fill == accent_fill(dark) && enabled {
+        lerp_color(
+            lerp_color(base, accent_fill_hover(dark), hover_t),
+            accent_fill_press(dark),
+            press_t,
+        )
+    } else {
+        lerp_color(
+            lerp_color(base, egui::Color32::WHITE, 0.14 * hover_t),
+            egui::Color32::BLACK,
+            0.12 * press_t,
+        )
+    };
     let painter = ui.painter();
     painter.circle_filled(rect.center(), radius, color);
     let glyph_color = if enabled {
         glyph_color
     } else {
-        with_alpha(glyph_color, 0.55)
+        text_tertiary(dark)
     };
-    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+    if icons_ready() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             glyph,
-            egui::FontId::new(16.0, egui::FontFamily::Name("icons".into())),
+            egui::FontId::new(16.0, icon_family()),
             glyph_color,
         );
     } else {
@@ -1820,28 +1801,197 @@ fn circle_button(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             fallback,
-            egui::FontId::proportional(15.0),
+            egui::FontId::proportional(TEXT_BODY),
             glyph_color,
         );
     }
     enabled && response.on_hover_text(tip).clicked()
 }
 
-fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+/// 40px brand mark: accent-gradient rounded square with a glyph.
+fn brand_mark(ui: &mut egui::Ui, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, RADIUS_L, accent_fill(dark));
+    // Vertical sheen: lighter top half, clipped by eye to the tile
+    // (inset so it never spills past the rounded corners).
+    let sheen = egui::Rect::from_min_max(
+        rect.min + egui::vec2(2.0, 2.0),
+        egui::pos2(rect.max.x - 2.0, rect.center().y),
+    );
+    paint_vertical_gradient(
+        painter,
+        sheen,
+        with_alpha(egui::Color32::WHITE, 0.22),
+        egui::Color32::TRANSPARENT,
+    );
+    paint_top_highlight(painter, rect, RADIUS_L, dark);
+    paint_icon(
+        painter,
+        rect.center(),
+        glyph::CHAT,
+        "D",
+        20.0,
+        egui::Color32::WHITE,
+    );
 }
+
+/// One empty-state suggestion card (icon + title + description).
+fn suggestion_card(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    fallback: &str,
+    title: &str,
+    desc: &str,
+    width: f32,
+    dark: bool,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 76.0), egui::Sense::click());
+    let hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("suggestion_hover", title)),
+        response.hovered(),
+        ANIM_FAST,
+    );
+    let press_t = animate_bool(
+        ui.ctx(),
+        egui::Id::unique(("suggestion_press", title)),
+        response.is_pointer_button_down_on(),
+        ANIM_PRESS,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, RADIUS_L, card_bg(dark));
+    if hover_t > 0.01 {
+        painter.rect_filled(rect, RADIUS_L, with_alpha(row_hover(dark), hover_t));
+    }
+    if press_t > 0.01 {
+        painter.rect_filled(rect, RADIUS_L, with_alpha(row_press(dark), press_t));
+    }
+    painter.rect_stroke(
+        rect,
+        RADIUS_L,
+        egui::Stroke::new(1.0, hairline(dark)),
+        egui::StrokeKind::Inside,
+    );
+    paint_top_highlight(painter, rect, RADIUS_L, dark);
+    paint_icon(
+        painter,
+        egui::pos2(rect.min.x + 20.0, rect.min.y + 22.0),
+        glyph,
+        fallback,
+        18.0,
+        accent_text(dark),
+    );
+    painter.text(
+        egui::pos2(rect.min.x + 40.0, rect.min.y + 22.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        strong_font_id(TEXT_UI),
+        lerp_color(text_secondary(dark), text_primary(dark), hover_t),
+    );
+    painter.text(
+        egui::pos2(rect.min.x + 16.0, rect.min.y + 50.0),
+        egui::Align2::LEFT_CENTER,
+        desc,
+        egui::FontId::proportional(TEXT_CAPTION),
+        text_tertiary(dark),
+    );
+    response.clicked()
+}
+
+/// "Working" indicator: three pulsing dots, no spinner.
+fn working_dots(ui: &mut egui::Ui, dark: bool) {
+    let time = ui.input(|i| i.time);
+    ui.horizontal(|ui| {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(36.0, 16.0), egui::Sense::hover());
+        for i in 0..3 {
+            let phase = (time * 3.2 - i as f64 * 0.55).sin() * 0.5 + 0.5;
+            let alpha = 0.25 + 0.75 * phase as f32;
+            ui.painter().circle_filled(
+                egui::pos2(rect.min.x + 6.0 + i as f32 * 12.0, rect.center().y),
+                3.0,
+                with_alpha(accent_text(dark), alpha),
+            );
+        }
+        ui.label(
+            egui::RichText::new("工作中…")
+                .size(TEXT_CAPTION)
+                .color(text_tertiary(dark)),
+        );
+    });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
+}
+
+/// Self-drawn collapsible card for reasoning/tool detail: faint
+/// fill, radius 10, caption header with status icon + chevron.
+/// Open state lives in egui memory keyed by `id`.
+#[allow(clippy::too_many_arguments)]
+fn collapsible_card(
+    ui: &mut egui::Ui,
+    id: (&str, usize),
+    status_glyph: &str,
+    status_fallback: &str,
+    title: &str,
+    status_color: egui::Color32,
+    default_open: bool,
+    dark: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let state_id = ui.make_persistent_id(("collapsible_card", id.0, id.1));
+    let mut open = ui
+        .data(|d| d.get_temp::<bool>(state_id))
+        .unwrap_or(default_open);
+    egui::Frame::new()
+        .fill(faint_bg(dark))
+        .corner_radius(10.0)
+        .stroke(egui::Stroke::new(1.0, hairline(dark)))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click());
+            if response.clicked() {
+                open = !open;
+            }
+            let painter = ui.painter();
+            paint_icon(
+                painter,
+                egui::pos2(rect.min.x + 8.0, rect.center().y),
+                status_glyph,
+                status_fallback,
+                14.0,
+                status_color,
+            );
+            painter.text(
+                egui::pos2(rect.min.x + 24.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                truncate_to_width(title, (width - 48.0).max(32.0), TEXT_CAPTION),
+                strong_font_id(TEXT_CAPTION),
+                text_secondary(dark),
+            );
+            paint_icon(
+                painter,
+                egui::pos2(rect.max.x - 8.0, rect.center().y),
+                if open {
+                    glyph::CHEVRON_UP
+                } else {
+                    glyph::CHEVRON_DOWN
+                },
+                if open { "⌃" } else { "⌄" },
+                12.0,
+                text_tertiary(dark),
+            );
+            if open {
+                ui.add_space(SPACE_S);
+                add_contents(ui);
+            }
+        });
+    ui.data_mut(|d| d.insert_temp(state_id, open));
+}
+
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1851,6 +2001,9 @@ impl eframe::App for App {
             self.start_loading(&ctx);
         }
         self.poll_events(&ctx);
+        // Sidebar plugin entries stay current (events + 30s poll,
+        // file IO on the plugin page's worker thread).
+        self.plugin_page.poll(&ctx);
 
         // Keyboard shortcuts: Ctrl+K search, Ctrl+N new chat, Ctrl+, settings.
         let (ctrl_k, ctrl_n, ctrl_comma) = ctx.input(|i| {
@@ -1880,27 +2033,33 @@ impl eframe::App for App {
             }
         }
 
-        // ---- unified sidebar: wide official-style panel that
-        // collapses to the 60px icon rail, animated (Fluent motion) ----
+        // ---- unified sidebar: 264px panel that collapses to the
+        // 60px icon rail, animated (Fluent motion), Mica-gradient
+        // fill with a hairline + inset shadow on the right edge ----
         let expand_t = animate_bool(
             &ctx,
             egui::Id::unique("sidebar_expand"),
             self.sidebar_open,
             ANIM_SLOW,
         );
-        let sidebar_width = egui::lerp(60.0..=284.0, expand_t);
+        let dark = ctx.global_style().visuals.dark_mode;
+        let sidebar_width = egui::lerp(RAIL_WIDTH..=SIDEBAR_WIDTH, expand_t);
         egui::Panel::left("sidebar")
             .resizable(false)
             .exact_size(sidebar_width)
             .frame(
                 egui::Frame::new()
-                    .fill(sidebar_bg(ctx.global_style().visuals.dark_mode))
+                    .fill(sidebar_bg(dark))
                     .inner_margin(egui::Margin::symmetric(
-                        egui::lerp(6.0..=10.0, expand_t) as i8,
+                        egui::lerp(6.0..=12.0, expand_t) as i8,
                         12,
                     )),
             )
             .show(ui, |ui| {
+                let rect = ui.clip_rect();
+                let (top, bottom) = sidebar_gradient(dark);
+                paint_vertical_gradient(ui.painter(), rect, top, bottom);
+                paint_sidebar_edge(ui.painter(), rect, dark);
                 if expand_t > 0.5 {
                     self.sidebar_expanded(ui, &ctx);
                 } else {
@@ -1908,44 +2067,85 @@ impl eframe::App for App {
                 }
             });
 
-        // ---- top bar ----
+        // ---- top bar: 48px, body-strong title, rounded usage bar.
+        // Backend status lives in the sidebar footer pill only. ----
         let mut want_reconnect = false;
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let title = self
-                    .current_session
-                    .as_ref()
-                    .and_then(|id| self.config.title_for(id))
-                    .unwrap_or("DeepSeek Harness");
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(14.5)
-                        .color(text_secondary(ui.visuals().dark_mode)),
+        egui::Panel::top("top_bar")
+            .exact_size(TOP_BAR_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(canvas_bg(dark))
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ui, |ui| {
+                let rect = ui.clip_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.min.x, rect.max.y - 0.5),
+                        egui::pos2(rect.max.x, rect.max.y - 0.5),
+                    ],
+                    egui::Stroke::new(1.0, hairline(dark)),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.backend_disconnected
-                        && !self.auto_retry_pending
-                        && !self.backend_missing
-                        && ui.button("重新連接後端").clicked()
-                    {
-                        want_reconnect = true;
-                    }
-                    if let Some((used, size)) = self.usage {
-                        let frac = (used as f32 / size as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(90.0)
-                                .text(format!(
-                                    "{}k / {}k",
-                                    used / 1000,
-                                    size / 1000
-                                )),
-                        );
-                    }
-                    ui.label(egui::RichText::new(&self.status).small().weak());
+                ui.horizontal(|ui| {
+                    let title = self
+                        .current_session
+                        .as_ref()
+                        .and_then(|id| self.config.title_for(id))
+                        .unwrap_or("DeepSeek Harness");
+                    ui.label(
+                        strong_text(title.to_owned())
+                            .size(TEXT_UI)
+                            .color(text_primary(dark)),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if self.backend_disconnected
+                                && !self.auto_retry_pending
+                                && !self.backend_missing
+                                && ui
+                                    .button(icon_label_job(
+                                        glyph::REFRESH,
+                                        "↻",
+                                        "重新連接後端",
+                                        TEXT_UI,
+                                        text_primary(dark),
+                                    ))
+                                    .clicked()
+                            {
+                                want_reconnect = true;
+                            }
+                            if let Some((used, size)) = self.usage {
+                                let frac =
+                                    (used as f32 / size.max(1) as f32).clamp(0.0, 1.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}k / {}k",
+                                        used / 1000,
+                                        size / 1000
+                                    ))
+                                    .size(TEXT_CAPTION)
+                                    .color(text_tertiary(dark)),
+                                );
+                                let (bar, _) = ui.allocate_exact_size(
+                                    egui::vec2(90.0, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(bar, RADIUS_PILL, faint_bg(dark));
+                                let filled = egui::Rect::from_min_size(
+                                    bar.min,
+                                    egui::vec2(bar.width() * frac, bar.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    filled,
+                                    RADIUS_PILL,
+                                    accent_fill(dark),
+                                );
+                            }
+                        },
+                    );
                 });
             });
-        });
         if want_reconnect {
             self.reconnect(&ctx);
         }
@@ -1990,38 +2190,43 @@ impl eframe::App for App {
         };
 
         // ---- main area ----
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.set_opacity(view_t);
-            match self.view {
-            View::Chat => self.chat_ui(ui, &ctx),
-            View::Plugins => {
-                let backend = self.backend_path.clone();
-                let version = self.backend_version.clone();
-                let action = self
-                    .plugin_page
-                    .ui(ui, &ctx, backend.as_deref(), &version);
-                if matches!(action, plugins::PluginAction::RestartBackend) {
-                    self.reconnect(&ctx);
-                    self.status = "重新啟動後端套用插件變更…".to_owned();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(canvas_bg(dark)))
+            .show(ui, |ui| {
+                let rect = ui.clip_rect();
+                let (top, bottom) = canvas_gradient(dark);
+                paint_vertical_gradient(ui.painter(), rect, top, bottom);
+                ui.set_opacity(view_t);
+                match self.view {
+                    View::Chat => self.chat_ui(ui, &ctx),
+                    View::Plugins => {
+                    let backend = self.backend_path.clone();
+                    let version = self.backend_version.clone();
+                    let action = self
+                        .plugin_page
+                        .ui(ui, &ctx, backend.as_deref(), &version);
+                    if matches!(action, plugins::PluginAction::RestartBackend) {
+                        self.reconnect(&ctx);
+                        self.status = "重新啟動後端套用插件變更…".to_owned();
+                    }
                 }
-            }
-            View::Files => {
-                if self.file_browser.is_none() {
-                    self.file_browser = Some(files::FileBrowser::new(PathBuf::from(
-                        self.workspace(),
-                    )));
+                    View::Files => {
+                    if self.file_browser.is_none() {
+                        self.file_browser = Some(files::FileBrowser::new(PathBuf::from(
+                            self.workspace(),
+                        )));
+                    }
+                    if let Some(browser) = &mut self.file_browser {
+                        browser.ui(ui, &ctx);
+                    }
                 }
-                if let Some(browser) = &mut self.file_browser {
-                    browser.ui(ui, &ctx);
+                    View::Terminal => {
+                    let cwd = PathBuf::from(self.workspace());
+                    self.terminal.ensure_started(&cwd, &ctx);
+                    self.terminal.ui(ui, &ctx);
                 }
-            }
-            View::Terminal => {
-                let cwd = PathBuf::from(self.workspace());
-                self.terminal.ensure_started(&cwd, &ctx);
-                self.terminal.ui(ui, &ctx);
-            }
-            }
-        });
+                }
+            });
 
         // ---- settings modal (in-app popup, official style) ----
         // Fade factor computed every frame (also while closed) so
@@ -2057,12 +2262,12 @@ impl eframe::App for App {
                             ctx.global_style().visuals.window_fill,
                             permission_t,
                         ))
-                        .corner_radius(RADIUS_XL)
+                        .corner_radius(RADIUS_MODAL)
                         .stroke(egui::Stroke::new(
                             1.0,
-                            with_alpha(hairline(dark), permission_t),
+                            with_alpha(hairline_strong(dark), permission_t),
                         ))
-                        .shadow(soft_shadow_alpha(dark, permission_t))
+                        .shadow(elevation(dark, 3, permission_t))
                         .inner_margin(egui::Margin::symmetric(
                             SPACE_L as i8,
                             SPACE_M as i8,
@@ -2070,7 +2275,14 @@ impl eframe::App for App {
                 )
                 .show(&ctx, |ui| {
                     ui.set_opacity(permission_t);
-                    ui.label(format!("工具呼叫：{}", prompt.tool_title));
+                    ui.horizontal(|ui| {
+                        ui.label(icon_text(glyph::WARNING, "⚠").color(warning_text(dark)));
+                        ui.label(
+                            strong_text(format!("工具呼叫：{}", prompt.tool_title))
+                                .size(TEXT_UI)
+                                .color(text_primary(dark)),
+                        );
+                    });
                     ui.add_space(SPACE_S);
                     ui.horizontal(|ui| {
                         for (option_id, name) in &prompt.options {
@@ -2122,27 +2334,28 @@ impl App {
 
     fn backend_dot(&self) -> egui::Color32 {
         if self.backend_ready {
-            egui::Color32::from_rgb(108, 203, 95)
+            egui::Color32::from_rgb(0x57, 0xAB, 0x5A)
         } else if self.backend_missing
             || (self.backend_disconnected && !self.auto_retry_pending)
         {
-            egui::Color32::from_rgb(255, 107, 107)
+            egui::Color32::from_rgb(0xE5, 0x53, 0x4B)
         } else {
-            egui::Color32::from_rgb(252, 210, 86)
+            egui::Color32::from_rgb(0xD2, 0x99, 0x22)
         }
     }
 
-    /// Collapsed 60px icon rail (the previous activity bar).
+    /// Collapsed 60px icon rail: nav, client-plugin entries,
+    /// settings, status dot.
     fn sidebar_collapsed(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         ui.vertical_centered(|ui| {
             if ui
-                .button(icon_text("\u{E700}", "☰"))
+                .button(icon_text(glyph::NAV, "☰"))
                 .on_hover_text("展開側邊欄")
                 .clicked()
             {
                 self.toggle_sidebar();
             }
-            ui.add_space(10.0);
+            ui.add_space(SPACE_S);
             for (view, icon, tip) in [
                 (View::Chat, RailIcon::Chat, "對話"),
                 (View::Plugins, RailIcon::Puzzle, "插件"),
@@ -2152,10 +2365,44 @@ impl App {
                 if rail_button(ui, icon, self.view == view, tip) {
                     self.view = view;
                 }
-                ui.add_space(6.0);
+                ui.add_space(SPACE_XS);
+            }
+            // Client plugins (dsh.client): same launch behaviour as
+            // the expanded section, icon-only. Capped so a long
+            // plugin list cannot push settings off the rail.
+            let client_plugins = self.plugin_page.client_plugins();
+            if !client_plugins.is_empty() {
+                ui.add_space(SPACE_XS);
+                let (line, _) = ui.allocate_exact_size(
+                    egui::vec2(28.0, 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(line, 0.0, hairline(ui.visuals().dark_mode));
+                ui.add_space(SPACE_S);
+                let slots = ((ui.available_height() - 300.0) / 52.0)
+                    .clamp(0.0, 6.0) as usize;
+                for plugin in client_plugins.iter().take(slots) {
+                    let tip = match &self.web_url {
+                        Some(_) => format!(
+                            "{}（{}）\n開啟官方介面（插件介面在官方 Web UI 渲染）",
+                            plugin.display_name, plugin.name
+                        ),
+                        None => format!(
+                            "{}（{}）\n官方 Web UI 尚未就緒",
+                            plugin.display_name, plugin.name
+                        ),
+                    };
+                    if rail_button(ui, RailIcon::Puzzle, false, &tip) {
+                        if let Some(url) = &self.web_url {
+                            open_url(url);
+                        }
+                    }
+                    ui.add_space(SPACE_XS);
+                }
             }
         });
-        let bottom = ui.available_height() - 96.0;
+        let bottom = ui.available_height() - 88.0;
         if bottom > 0.0 {
             ui.add_space(bottom);
         }
@@ -2163,98 +2410,244 @@ impl App {
             if rail_button(ui, RailIcon::Gear, self.settings_open, "設定") {
                 self.settings_open = true;
             }
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("●").color(self.backend_dot()))
-                .on_hover_text(&self.status);
+            ui.add_space(SPACE_S);
+            status_dot(ui, self.backend_dot()).on_hover_text(&self.status);
         });
     }
 
-    /// Expanded official-style wide sidebar.
+    /// Expanded official-style wide sidebar (264px).
     fn sidebar_expanded(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dark = ui.visuals().dark_mode;
         // Header: nav toggle + logo + badge.
         ui.horizontal(|ui| {
             if ui
-                .button(icon_text("\u{E700}", "☰"))
+                .button(icon_text(glyph::NAV, "☰"))
                 .on_hover_text("收合側邊欄")
                 .clicked()
             {
                 self.toggle_sidebar();
             }
             ui.label(
-                egui::RichText::new("deepseek")
-                    .size(19.0)
-                    .strong()
-                    .color(text_primary(ui.visuals().dark_mode)),
+                strong_text("deepseek")
+                    .size(TEXT_SUBTITLE)
+                    .color(text_primary(dark)),
             );
             badge(ui, "HARNESS");
         });
-        ui.add_space(14.0);
+        ui.add_space(SPACE_M);
 
-        // Full-width new conversation button.
-        if ui
-            .add_sized(
-                [ui.available_width(), 40.0],
-                egui::Button::new(
-                    egui::RichText::new("＋  新對話").size(15.0),
-                )
-                .corner_radius(RADIUS_M)
-                .fill(if ui.visuals().dark_mode { egui::Color32::from_rgb(58, 58, 58) } else { egui::Color32::from_rgb(222, 222, 222) }),
-            )
-            .clicked()
+        // New conversation: accent-tint button, nav-aligned.
         {
-            self.view = View::Chat;
-            self.new_chat();
+            let width = ui.available_width();
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(width, NEW_CHAT_HEIGHT),
+                egui::Sense::click(),
+            );
+            let hover_t = animate_bool(
+                ui.ctx(),
+                egui::Id::unique("new_chat_hover"),
+                response.hovered(),
+                ANIM_FAST,
+            );
+            let press_t = animate_bool(
+                ui.ctx(),
+                egui::Id::unique("new_chat_press"),
+                response.is_pointer_button_down_on(),
+                ANIM_PRESS,
+            );
+            let painter = ui.painter();
+            painter.rect_filled(rect, RADIUS_M, selection_tint(dark));
+            if hover_t > 0.01 {
+                painter.rect_filled(
+                    rect,
+                    RADIUS_M,
+                    with_alpha(selection_tint(dark), hover_t),
+                );
+            }
+            if press_t > 0.01 {
+                painter.rect_filled(
+                    rect,
+                    RADIUS_M,
+                    with_alpha(row_press(dark), press_t),
+                );
+            }
+            paint_top_highlight(painter, rect, RADIUS_M, dark);
+            paint_icon(
+                painter,
+                egui::pos2(rect.min.x + 18.0, rect.center().y),
+                glyph::ADD,
+                "＋",
+                16.0,
+                accent_text(dark),
+            );
+            painter.text(
+                egui::pos2(rect.min.x + 36.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "新對話",
+                strong_font_id(TEXT_UI),
+                accent_text(dark),
+            );
+            if response.clicked() {
+                self.view = View::Chat;
+                self.new_chat();
+            }
         }
-        ui.add_space(16.0);
+        ui.add_space(SPACE_L);
 
         // Navigation rows.
         for (view, glyph, fallback, label) in [
-            (View::Chat, "\u{E8F2}", "對", "對話"),
-            (View::Plugins, "\u{EA86}", "插", "插件"),
-            (View::Files, "\u{E8B7}", "檔", "檔案"),
-            (View::Terminal, "\u{E756}", "終", "終端機"),
+            (View::Chat, glyph::CHAT, "對", "對話"),
+            (View::Plugins, glyph::PUZZLE, "插", "插件"),
+            (View::Files, glyph::FOLDER, "檔", "檔案"),
+            (View::Terminal, glyph::COMMAND_PROMPT, "終", "終端機"),
         ] {
             if nav_row(ui, glyph, fallback, label, self.view == view) {
                 self.view = view;
             }
-            ui.add_space(2.0);
+            ui.add_space(SPACE_XS);
         }
-        if nav_row(ui, "\u{E713}", "設", "設定", self.settings_open) {
+        if nav_row(ui, glyph::SETTINGS, "設", "設定", self.settings_open) {
             self.settings_open = true;
         }
-        ui.add_space(2.0);
 
-        ui.add_space(18.0);
-        ui.label(
-            egui::RichText::new("工作區")
-                .size(13.0)
-                .color(egui::Color32::from_rgb(160, 160, 160)),
-        );
-        ui.add_space(6.0);
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.conversation_search)
-                .hint_text("搜尋對話… (Ctrl+K)")
-                .desired_width(f32::INFINITY),
-        );
-        if self.focus_search {
-            search.request_focus();
-            self.focus_search = false;
+        // Client plugins: installed packages whose manifest declares
+        // dsh.client. Their interface renders in the official Web
+        // UI, so a click opens that URL in the system browser —
+        // labelled as such, never faked natively. Disabled until
+        // the backend hands us its Web UI URL.
+        let client_plugins = self.plugin_page.client_plugins();
+        if !client_plugins.is_empty() {
+            ui.add_space(SPACE_L);
+            ui.horizontal(|ui| {
+                ui.add_space(SPACE_M);
+                section_caption(ui, "插件");
+                ui.label(
+                    egui::RichText::new("在官方 Web UI 開啟")
+                        .size(TEXT_MICRO)
+                        .color(text_tertiary(dark)),
+                );
+            });
+            ui.add_space(SPACE_XS);
+            let rows_height = (client_plugins.len() as f32 * (NAV_ROW_HEIGHT + SPACE_XS))
+                .min(3.0 * (NAV_ROW_HEIGHT + SPACE_XS))
+                .min((ui.available_height() * 0.24).max(NAV_ROW_HEIGHT));
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar-client-plugins")
+                .max_height(rows_height)
+                .show(ui, |ui| {
+                    for plugin in &client_plugins {
+                        let tip = match &self.web_url {
+                            Some(_) => format!(
+                                "{}（{}）\n開啟官方介面（插件介面在官方 Web UI 渲染）",
+                                plugin.display_name, plugin.name
+                            ),
+                            None => format!(
+                                "{}（{}）\n官方 Web UI 尚未就緒，後端就緒後可開啟",
+                                plugin.display_name, plugin.name
+                            ),
+                        };
+                        if nav_row_enabled(
+                            ui,
+                            glyph::PUZZLE,
+                            "插",
+                            &plugin.display_name,
+                            false,
+                            self.web_url.is_some(),
+                            Some(&tip),
+                        ) {
+                            if let Some(url) = &self.web_url {
+                                open_url(url);
+                            }
+                        }
+                        ui.add_space(SPACE_XS);
+                    }
+                });
         }
-        ui.add_space(8.0);
+
+        ui.add_space(SPACE_L);
+        ui.horizontal(|ui| {
+            ui.add_space(SPACE_M);
+            section_caption(ui, "工作區");
+        });
+        ui.add_space(SPACE_S);
+
+        // Self-drawn search box: magnifier + Ctrl K chip + focus
+        // stroke (focus state lags one frame, the frame is painted
+        // before the edit inside it runs).
+        let focus_t = animate_bool(
+            ui.ctx(),
+            egui::Id::unique("sidebar_search_focus"),
+            self.search_focused,
+            ANIM_FAST,
+        );
+        let mut search_response = None;
+        egui::Frame::new()
+            .fill(extreme_bg(dark))
+            .corner_radius(RADIUS_M)
+            .stroke(egui::Stroke::new(
+                1.0,
+                lerp_color(hairline_strong(dark), accent_text(dark), focus_t),
+            ))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        icon_text(glyph::SEARCH, "搜").color(text_tertiary(dark)),
+                    );
+                    let edit_width = (ui.available_width() - 76.0).max(60.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.conversation_search)
+                            .hint_text("搜尋對話…")
+                            .desired_width(edit_width)
+                            .frame(egui::Frame::NONE),
+                    );
+                    search_response = Some(response);
+                    egui::Frame::new()
+                        .fill(faint_bg(dark))
+                        .corner_radius(RADIUS_S)
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Ctrl K")
+                                    .size(TEXT_MICRO)
+                                    .color(text_tertiary(dark)),
+                            );
+                        });
+                });
+            });
+        if let Some(response) = search_response {
+            self.search_focused = response.has_focus();
+            if self.focus_search {
+                response.request_focus();
+                self.focus_search = false;
+            }
+        }
+        ui.add_space(SPACE_S);
 
         // Workspace folder row: click to pick a different folder.
         let ws_name = self.workspace_name();
         let ws_path = self.workspace();
-        if nav_row(ui, "\u{E8B7}", "檔", &ws_name, false) {
+        if nav_row_enabled(
+            ui,
+            glyph::FOLDER,
+            "檔",
+            &ws_name,
+            false,
+            true,
+            Some(&ws_path),
+        ) {
             self.pick_workspace(ctx);
         }
-        ui.label(
-            egui::RichText::new(&ws_path)
-                .size(11.0)
-                .color(egui::Color32::from_rgb(130, 130, 130)),
-        )
-        .on_hover_text(&ws_path);
-        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(SPACE_M);
+            ui.label(
+                egui::RichText::new(&ws_path)
+                    .size(TEXT_MICRO)
+                    .color(text_tertiary(dark)),
+            )
+            .on_hover_text(&ws_path);
+        });
+        ui.add_space(SPACE_S);
 
         // Conversation list (local titled index + backend session/list).
         let mut entries: Vec<(String, String, String)> = self
@@ -2285,19 +2678,18 @@ impl App {
         }
         let mut switch: Option<(String, String)> = None;
         egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 56.0).max(60.0))
+            .id_salt("sidebar-conversations")
+            .max_height((ui.available_height() - 52.0).max(60.0))
             .show(ui, |ui| {
                 for (id, title, cwd) in &entries {
                     let selected = self.current_session.as_deref() == Some(id.as_str())
                         && self.view == View::Chat;
-                    let label: String = title.chars().take(26).collect();
-                    // Conversation rows: no icon, indented like the official list.
+                    let label = truncate_to_width(title, (ui.available_width() - 24.0).max(32.0), TEXT_UI);
                     let width = ui.available_width();
                     let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(width, 38.0),
+                        egui::vec2(width, CONV_ROW_HEIGHT),
                         egui::Sense::click(),
                     );
-                    let dark = ui.visuals().dark_mode;
                     let hover_t = animate_bool(
                         ui.ctx(),
                         egui::Id::unique(("conv_row_hover", id.as_str())),
@@ -2313,6 +2705,11 @@ impl App {
                     let painter = ui.painter();
                     if selected {
                         painter.rect_filled(rect, RADIUS_M, row_selected(dark));
+                        let bar = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x + 2.0, rect.center().y - 9.0),
+                            egui::vec2(3.0, 18.0),
+                        );
+                        painter.rect_filled(bar, RADIUS_PILL, accent_text(dark));
                     } else {
                         if hover_t > 0.01 {
                             painter.rect_filled(
@@ -2325,36 +2722,43 @@ impl App {
                             painter.rect_filled(
                                 rect,
                                 RADIUS_M,
-                                with_alpha(row_selected(dark), press_t),
+                                with_alpha(row_press(dark), press_t),
                             );
                         }
                     }
                     painter.text(
-                        egui::pos2(rect.min.x + 16.0, rect.center().y),
+                        egui::pos2(rect.min.x + SPACE_M, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &label,
-                        egui::FontId::proportional(14.0),
                         if selected {
-                            text_primary(ui.visuals().dark_mode)
+                            strong_font_id(TEXT_UI)
                         } else {
-                            text_secondary(ui.visuals().dark_mode)
+                            egui::FontId::proportional(TEXT_UI)
+                        },
+                        if selected {
+                            text_primary(dark)
+                        } else {
+                            lerp_color(text_secondary(dark), text_primary(dark), hover_t)
                         },
                     );
                     if response.on_hover_text(cwd).clicked() {
                         switch = Some((id.clone(), cwd.clone()));
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(SPACE_XS);
                 }
                 if entries.is_empty() {
-                    ui.label(
-                        egui::RichText::new(if query.is_empty() {
-                            "還沒有對話"
-                        } else {
-                            "沒有符合的對話"
-                        })
-                        .small()
-                        .weak(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space(SPACE_M);
+                        ui.label(
+                            egui::RichText::new(if query.is_empty() {
+                                "還沒有對話"
+                            } else {
+                                "沒有符合的對話"
+                            })
+                            .size(TEXT_CAPTION)
+                            .color(text_tertiary(dark)),
+                        );
+                    });
                 }
             });
         if let Some((id, cwd)) = switch {
@@ -2362,78 +2766,127 @@ impl App {
             self.switch_conversation(&id, &cwd);
         }
 
-        // Footer: backend status.
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("●").color(self.backend_dot()));
-            ui.label(
-                egui::RichText::new(&self.status)
-                    .small()
-                    .color(egui::Color32::from_rgb(170, 170, 170)),
-            );
-        });
+        // Footer: backend status pill (the one place status shows).
+        ui.add_space(SPACE_S);
+        egui::Frame::new()
+            .fill(faint_bg(dark))
+            .corner_radius(RADIUS_PILL)
+            .stroke(egui::Stroke::new(1.0, hairline(dark)))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    status_dot(ui, self.backend_dot());
+                    let status = truncate_to_width(&self.status, 180.0, TEXT_CAPTION);
+                    ui.label(
+                        egui::RichText::new(status)
+                            .size(TEXT_CAPTION)
+                            .color(text_secondary(dark)),
+                    )
+                    .on_hover_text(&self.status);
+                });
+            });
     }
 
     /// The composer box, shared by the centered empty state and the
-    /// bottom-pinned conversation state.
+    /// bottom-pinned conversation state. Focus lifts it: accent
+    /// stroke, e1 -> e2 shadow, accent glow behind.
     fn composer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let dark = ui.visuals().dark_mode;
-        egui::Frame::new()
+        let focus_t = animate_bool(
+            ui.ctx(),
+            egui::Id::unique("composer_focus"),
+            self.composer_focused,
+            ANIM_FAST,
+        );
+        if focus_t > 0.01 {
+            let rect = ui.available_rect_before_wrap();
+            paint_accent_glow(
+                ui.painter(),
+                egui::pos2(rect.center().x, rect.min.y + 56.0),
+                220.0,
+                dark,
+                focus_t,
+            );
+        }
+        let frame = egui::Frame::new()
             .fill(card_bg(dark))
             .corner_radius(RADIUS_XL)
             .inner_margin(egui::Margin::symmetric(SPACE_L as i8, SPACE_M as i8))
-            .stroke(egui::Stroke::new(1.0, hairline(dark)))
-            .shadow(soft_shadow(dark))
+            .stroke(egui::Stroke::new(
+                1.0,
+                lerp_color(hairline_strong(dark), accent_text(dark), focus_t),
+            ))
+            .shadow(elevation(dark, if focus_t > 0.5 { 2 } else { 1 }, 1.0))
             .show(ui, |ui| {
                 if !self.attachments.is_empty() {
                     let mut remove: Option<usize> = None;
                     ui.horizontal_wrapped(|ui| {
                         for (i, att) in self.attachments.iter().enumerate() {
-                            // E91B Photo / E7C3 Page; plain text fallback.
-                            ui.label(icon_text(
-                                if att.is_image { "\u{E91B}" } else { "\u{E7C3}" },
-                                if att.is_image { "[圖]" } else { "[檔]" },
-                            ));
-                            ui.label(egui::RichText::new(&att.name).small());
-                            if ui
-                                .small_button(icon_text("\u{E711}", "✕"))
-                                .clicked()
-                            {
-                                remove = Some(i);
-                            }
+                            // Attachment chip: concentric radius
+                            // (composer 16 - padding 8 = 8).
+                            egui::Frame::new()
+                                .fill(faint_bg(dark))
+                                .corner_radius(RADIUS_M)
+                                .stroke(egui::Stroke::new(1.0, hairline(dark)))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            icon_text_size(
+                                                if att.is_image {
+                                                    glyph::PHOTO
+                                                } else {
+                                                    glyph::PAGE
+                                                },
+                                                if att.is_image { "圖" } else { "檔" },
+                                                14.0,
+                                            )
+                                            .color(accent_text(dark)),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&att.name)
+                                                .size(TEXT_CAPTION)
+                                                .color(text_primary(dark)),
+                                        );
+                                        if ui
+                                            .small_button(icon_text_size(
+                                                glyph::CANCEL,
+                                                "✕",
+                                                12.0,
+                                            ))
+                                            .on_hover_text("移除附件")
+                                            .clicked()
+                                        {
+                                            remove = Some(i);
+                                        }
+                                    });
+                                });
                         }
                     });
                     if let Some(i) = remove {
                         self.attachments.remove(i);
                     }
-                    ui.add_space(SPACE_XS);
+                    ui.add_space(SPACE_S);
                 }
 
                 let edit = egui::TextEdit::multiline(&mut self.input)
-                    .hint_text(
-                        "描述你想要構建的內容…（Enter 送出，Shift+Enter 換行）",
-                    )
+                    .hint_text("描述你想要構建的內容…（Enter 送出，Shift+Enter 換行）")
+                    .font(egui::FontId::proportional(TEXT_BODY))
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .frame(egui::Frame::NONE);
                 let response = ui.add(edit);
+                self.composer_focused = response.has_focus();
                 let enter_send = response.has_focus()
-                    && ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                    });
-                ui.add_space(6.0);
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                ui.add_space(SPACE_S);
 
                 ui.horizontal(|ui| {
-                    // Circular + button.
                     if circle_button(
                         ui,
-                        "\u{E710}",
+                        glyph::ADD,
                         "＋",
-                        if dark {
-                            egui::Color32::from_rgb(58, 58, 58)
-                        } else {
-                            egui::Color32::from_rgb(222, 222, 222)
-                        },
+                        faint_bg(dark),
                         text_primary(dark),
                         true,
                         "加入檔案",
@@ -2446,9 +2899,9 @@ impl App {
                             if self.prompt_in_flight.is_some() {
                                 if circle_button(
                                     ui,
-                                    "\u{E71A}",
+                                    glyph::STOP,
                                     "■",
-                                    egui::Color32::from_rgb(150, 60, 60),
+                                    danger_fill(dark),
                                     egui::Color32::WHITE,
                                     true,
                                     "停止",
@@ -2460,14 +2913,13 @@ impl App {
                                     }
                                 }
                             } else {
-                                let can_send = self.backend_ready
-                                    && self.current_session.is_some();
-                                // Blue circular send button.
+                                let can_send =
+                                    self.backend_ready && self.current_session.is_some();
                                 if circle_button(
                                     ui,
-                                    "\u{E724}",
+                                    glyph::SEND,
                                     "↑",
-                                    egui::Color32::from_rgb(38, 110, 190),
+                                    accent_fill(dark),
                                     egui::Color32::WHITE,
                                     can_send,
                                     "送出",
@@ -2481,32 +2933,64 @@ impl App {
                     );
                 });
             });
+        paint_top_highlight(ui.painter(), frame.response.rect, RADIUS_XL, dark);
     }
 
     fn chat_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dark = ui.visuals().dark_mode;
         if self.backend_missing {
             ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.heading("找不到 DeepSeek Harness 後端");
-                ui.label("這個介面需要官方 Harness 後端（dsh）才能運作，不會假裝連上。");
+                ui.add_space(64.0);
+                brand_mark(ui, dark);
+                ui.add_space(SPACE_L);
                 ui.label(
-                    egui::RichText::new(&self.status)
-                        .small()
-                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                    strong_text("找不到 DeepSeek Harness 後端")
+                        .size(TEXT_TITLE)
+                        .color(text_primary(dark)),
                 );
-                ui.add_space(10.0);
-                if ui.button("前往下載官方 DeepSeek Harness").clicked() {
-                    open_url(INSTALL_URL);
-                }
-                if ui.button("重新偵測").clicked() {
-                    self.reconnect(ctx);
-                }
+                ui.add_space(SPACE_S);
                 ui.label(
                     egui::RichText::new(
-                        "裝好後重開本程式，或到設定裡手動指定 dsh 路徑。",
+                        "這個介面需要官方 Harness 後端（dsh）才能運作，不會假裝連上。",
                     )
-                    .small()
-                    .weak(),
+                    .size(TEXT_UI)
+                    .color(text_secondary(dark)),
+                );
+                ui.label(
+                    egui::RichText::new(&self.status)
+                        .size(TEXT_CAPTION)
+                        .color(danger_text(dark)),
+                );
+                ui.add_space(SPACE_L);
+                if ui
+                    .button(icon_label_job(
+                        glyph::DOWNLOAD,
+                        "下",
+                        "前往下載官方 DeepSeek Harness",
+                        TEXT_UI,
+                        text_primary(dark),
+                    ))
+                    .clicked()
+                {
+                    open_url(INSTALL_URL);
+                }
+                if ui
+                    .button(icon_label_job(
+                        glyph::REFRESH,
+                        "↻",
+                        "重新偵測",
+                        TEXT_UI,
+                        text_primary(dark),
+                    ))
+                    .clicked()
+                {
+                    self.reconnect(ctx);
+                }
+                ui.add_space(SPACE_S);
+                ui.label(
+                    egui::RichText::new("裝好後重開本程式，或到設定裡手動指定 dsh 路徑。")
+                        .size(TEXT_CAPTION)
+                        .color(text_tertiary(dark)),
                 );
             });
             return;
@@ -2516,63 +3000,125 @@ impl App {
         // conversation (messages stay visible), with a manual
         // reconnect entry once the automatic attempt is exhausted.
         if self.backend_disconnected || self.auto_retry_pending {
-            let dark = ui.visuals().dark_mode;
             let mut want_reconnect = false;
-            egui::Frame::new()
+            let banner = egui::Frame::new()
                 .fill(card_bg(dark))
                 .corner_radius(RADIUS_L)
-                .stroke(egui::Stroke::new(1.0, hairline(dark)))
-                .inner_margin(egui::Margin::symmetric(
-                    SPACE_L as i8,
-                    SPACE_M as i8,
-                ))
+                .stroke(egui::Stroke::new(1.0, hairline_strong(dark)))
+                .shadow(elevation(dark, 0, 1.0))
+                .inner_margin(egui::Margin::symmetric(SPACE_L as i8, SPACE_M as i8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if self.auto_retry_pending {
                             ui.spinner();
+                        } else {
+                            ui.label(
+                                icon_text(glyph::WARNING, "⚠")
+                                    .color(warning_text(dark)),
+                            );
                         }
                         ui.label(
                             egui::RichText::new(&self.status)
+                                .size(TEXT_UI)
                                 .color(text_primary(dark)),
                         );
                         if self.backend_disconnected
                             && !self.auto_retry_pending
-                            && ui.button("重新連接後端").clicked()
+                            && ui
+                                .button(icon_label_job(
+                                    glyph::REFRESH,
+                                    "↻",
+                                    "重新連接後端",
+                                    TEXT_UI,
+                                    text_primary(dark),
+                                ))
+                                .clicked()
                         {
                             want_reconnect = true;
                         }
                     });
                 });
+            paint_top_highlight(ui.painter(), banner.response.rect, RADIUS_L, dark);
             ui.add_space(SPACE_S);
             if want_reconnect {
                 self.reconnect(ctx);
             }
         }
 
-        // Empty state, official style: big title + badge, composer
-        // centered below it (not pinned to the bottom).
+        // Empty state: brand mark, display title, subtitle, composer
+        // and 2x2 suggestion cards, all on the 760px content axis.
         if self.messages.is_empty() && self.prompt_in_flight.is_none() {
-            let width = ui.available_width().min(820.0);
+            let width = ui.available_width().min(CONTENT_WIDTH);
             let margin = ((ui.available_width() - width) / 2.0).max(0.0);
-            ui.add_space((ui.available_height() * 0.26).max(40.0));
+            ui.add_space((ui.available_height() * 0.16).max(SPACE_XXL));
             ui.horizontal(|ui| {
                 ui.add_space(margin);
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     ui.vertical_centered(|ui| {
                         ui.multiply_opacity(self.empty_fade_t);
+                        brand_mark(ui, dark);
+                        ui.add_space(SPACE_L);
                         ui.label(
-                            egui::RichText::new(&self.empty_title)
-                                .size(34.0)
-                                .strong()
-                                .color(text_primary(ui.visuals().dark_mode)),
+                            strong_text(self.empty_title.clone())
+                                .size(TEXT_DISPLAY)
+                                .color(text_primary(dark)),
+                        );
+                        ui.add_space(SPACE_S);
+                        ui.label(
+                            egui::RichText::new(
+                                "在本機的 DeepSeek Harness 後端上構建、除錯與探索",
+                            )
+                            .size(TEXT_UI)
+                            .color(text_secondary(dark)),
                         );
                     });
                     ui.add_space(SPACE_XL);
                     // Workspace selector + current model, above the box.
                     ui.horizontal(|ui| {
+                        let mut job = egui::text::LayoutJob::default();
+                        if icons_ready() {
+                            job.append(
+                                glyph::FOLDER,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::new(16.0, icon_family()),
+                                    color: text_secondary(dark),
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        job.append(
+                            &self.workspace_name(),
+                            6.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(TEXT_UI),
+                                color: text_primary(dark),
+                                valign: egui::Align::Center,
+                                ..Default::default()
+                            },
+                        );
+                        if icons_ready() {
+                            job.append(
+                                glyph::CHEVRON_DOWN,
+                                4.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::new(12.0, icon_family()),
+                                    color: text_tertiary(dark),
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         if ui
-                            .button(format!("{} ▾", self.workspace_name()))
+                            .add(
+                                egui::Button::new(job)
+                                    .corner_radius(RADIUS_PILL)
+                                    .min_size(egui::vec2(0.0, CHIP_HEIGHT))
+                                    .fill(faint_bg(dark))
+                                    .stroke(egui::Stroke::new(1.0, hairline(dark))),
+                            )
                             .on_hover_text("選擇工作區資料夾")
                             .clicked()
                         {
@@ -2582,40 +3128,74 @@ impl App {
                         if !model.is_empty() {
                             ui.label(
                                 egui::RichText::new(model)
-                                    .color(text_secondary(ui.visuals().dark_mode)),
+                                    .size(TEXT_CAPTION)
+                                    .color(text_tertiary(dark)),
                             );
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(SPACE_S);
+                    // Accent glow behind the composer.
+                    {
+                        let rect = ui.available_rect_before_wrap();
+                        paint_accent_glow(
+                            ui.painter(),
+                            egui::pos2(rect.center().x, rect.min.y + 64.0),
+                            280.0,
+                            dark,
+                            1.0,
+                        );
+                    }
                     self.composer_ui(ui, ctx);
-                    ui.add_space(18.0);
+                    ui.add_space(SPACE_L);
                     let mut suggestion: Option<&str> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for text in [
+                    let suggestions: [(&str, &str, &str, &str, &str); 4] = [
+                        (
+                            glyph::CODE,
+                            "碼",
+                            "解釋專案結構",
+                            "快速摸清這個工作區的組成",
                             "解釋這個專案的結構",
+                        ),
+                        (
+                            glyph::HISTORY,
+                            "史",
+                            "最近改過的檔案",
+                            "找出近期變更與其目的",
                             "幫我找最近改過的檔案",
+                        ),
+                        (
+                            glyph::LIGHTNING,
+                            "電",
                             "寫一個小工具",
+                            "從需求到可執行的小程式",
+                            "寫一個小工具",
+                        ),
+                        (
+                            glyph::SEARCH,
+                            "搜",
+                            "檢查可優化之處",
+                            "效能、結構與可維護性掃描",
                             "檢查有什麼可以優化的",
-                        ] {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(text).size(13.5),
-                                    )
-                                    .corner_radius(RADIUS_PILL)
-                                    .min_size(egui::vec2(0.0, 36.0))
-                                    .fill(card_bg(ui.visuals().dark_mode))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        hairline(ui.visuals().dark_mode),
-                                    )),
-                                )
-                                .clicked()
+                        ),
+                    ];
+                    let card_w = (width - SPACE_M) / 2.0;
+                    for row in suggestions.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for (i, (glyph, fallback, title, desc, prompt)) in
+                                row.iter().enumerate()
                             {
-                                suggestion = Some(text);
+                                if i > 0 {
+                                    ui.add_space(SPACE_M);
+                                }
+                                if suggestion_card(
+                                    ui, glyph, fallback, title, desc, card_w, dark,
+                                ) {
+                                    suggestion = Some(prompt);
+                                }
                             }
-                        }
-                    });
+                        });
+                        ui.add_space(SPACE_M);
+                    }
                     if let Some(text) = suggestion {
                         self.input = text.to_owned();
                     }
@@ -2626,9 +3206,13 @@ impl App {
 
         // Conversation state: composer pinned to the bottom.
         egui::Panel::bottom("composer")
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
             .show(ui, |ui| {
-                let width = ui.available_width().min(820.0);
+                let width = ui.available_width().min(CONTENT_WIDTH);
                 let margin = ((ui.available_width() - width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(margin);
@@ -2639,40 +3223,40 @@ impl App {
                 });
             });
 
-        // Messages, centered column.
+        // Messages, centred 760px column.
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let width = ui.available_width().min(820.0);
+                let width = ui.available_width().min(CONTENT_WIDTH);
                 let margin = ((ui.available_width() - width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(margin);
                     ui.vertical(|ui| {
                         ui.set_width(width);
-                        ui.add_space(14.0);
-                        let start = self
-                            .messages
-                            .len()
-                            .saturating_sub(MAX_RENDERED_MESSAGES);
+                        ui.add_space(SPACE_XL);
+                        let start =
+                            self.messages.len().saturating_sub(MAX_RENDERED_MESSAGES);
                         if start > 0 {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "（只顯示最近 {MAX_RENDERED_MESSAGES} 則，完整紀錄在後端）"
                                 ))
-                                .small()
-                                .weak(),
+                                .size(TEXT_CAPTION)
+                                .color(text_tertiary(dark)),
                             );
+                            ui.add_space(SPACE_M);
                         }
                         for (i, msg) in self.messages.iter().enumerate().skip(start) {
                             self.message_ui(ui, i, msg);
-                            ui.add_space(16.0);
+                            // Turn gap 28; tool/system rows sit closer.
+                            ui.add_space(match msg.kind {
+                                MsgKind::User | MsgKind::Assistant => 28.0,
+                                _ => SPACE_M,
+                            });
                         }
                         if self.prompt_in_flight.is_some() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(egui::RichText::new("工作中…").weak());
-                            });
+                            working_dots(ui, dark);
                         }
                     });
                 });
@@ -2680,75 +3264,161 @@ impl App {
     }
 
     fn message_ui(&self, ui: &mut egui::Ui, index: usize, msg: &Message) {
+        let dark = ui.visuals().dark_mode;
         match msg.kind {
             MsgKind::User => {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    // Asymmetric tail corner (se = 6).
                     egui::Frame::new()
-                        .fill(if ui.visuals().dark_mode {
-                            egui::Color32::from_rgb(52, 52, 52)
-                        } else {
-                            egui::Color32::from_rgb(228, 228, 228)
+                        .fill(selection_tint(dark))
+                        .corner_radius(egui::CornerRadius {
+                            nw: RADIUS_XL as u8,
+                            ne: RADIUS_XL as u8,
+                            sw: RADIUS_XL as u8,
+                            se: RADIUS_CONTROL as u8,
                         })
-                        .corner_radius(RADIUS_XL)
-                        .inner_margin(egui::Margin::symmetric(16, 10))
+                        .stroke(egui::Stroke::new(1.0, hairline(dark)))
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
                             ui.set_max_width(560.0);
-                            ui.add(egui::Label::new(&msg.text).selectable(true).wrap());
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = ui.available_width();
+                            job.append(
+                                &msg.text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(TEXT_BODY),
+                                    line_height: Some(TEXT_BODY_LINE),
+                                    color: text_primary(dark),
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).selectable(true).wrap());
                         });
                 });
             }
             MsgKind::Assistant => {
                 if !msg.reasoning.is_empty() {
-                    egui::CollapsingHeader::new("思考過程")
-                        .id_salt(("reasoning", index))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&msg.reasoning).small().weak());
-                        });
+                    collapsible_card(
+                        ui,
+                        ("reasoning", index),
+                        glyph::INFO,
+                        "思",
+                        "思考過程",
+                        text_tertiary(dark),
+                        false,
+                        dark,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(&msg.reasoning)
+                                    .size(TEXT_CAPTION)
+                                    .color(text_secondary(dark)),
+                            );
+                        },
+                    );
+                    if !msg.text.is_empty() {
+                        ui.add_space(SPACE_S);
+                    }
                 }
                 if !msg.text.is_empty() {
-                    ui.add(egui::Label::new(&msg.text).selectable(true).wrap());
+                    markdown::markdown_ui(ui, &msg.text, index);
                 }
             }
             MsgKind::Tool => {
-                let icon = match msg.tool_status.as_str() {
-                    "completed" => "✓",
-                    "failed" => "✕",
-                    _ => "…",
-                };
+                let (status_glyph, status_fallback, status_color, status_text) =
+                    match msg.tool_status.as_str() {
+                        "completed" => {
+                            (glyph::COMPLETED, "✓", success_text(dark), "完成")
+                        }
+                        "failed" => (glyph::ERROR, "✕", danger_text(dark), "失敗"),
+                        _ => (glyph::REFRESH, "…", text_tertiary(dark), "執行中"),
+                    };
                 if msg.tool_detail.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("{} {icon}", msg.text))
-                            .small()
-                            .weak(),
-                    );
+                    egui::Frame::new()
+                        .fill(faint_bg(dark))
+                        .corner_radius(10.0)
+                        .stroke(egui::Stroke::new(1.0, hairline(dark)))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    icon_text(status_glyph, status_fallback)
+                                        .color(status_color),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&msg.text)
+                                        .size(TEXT_CAPTION)
+                                        .color(text_secondary(dark)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(status_text)
+                                        .size(TEXT_MICRO)
+                                        .color(text_tertiary(dark)),
+                                );
+                            });
+                        });
                 } else {
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("{} {icon}", msg.text))
-                            .small()
-                            .weak(),
-                    )
-                    .id_salt(("tool", index))
-                    .show(ui, |ui| {
-                        let detail: String =
-                            msg.tool_detail.chars().take(4000).collect();
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(detail).monospace().small(),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                    });
+                    collapsible_card(
+                        ui,
+                        ("tool", index),
+                        status_glyph,
+                        status_fallback,
+                        &format!("{} · {}", msg.text, status_text),
+                        status_color,
+                        false,
+                        dark,
+                        |ui| {
+                            let detail: String =
+                                msg.tool_detail.chars().take(4000).collect();
+                            egui::Frame::new()
+                                .fill(extreme_bg(dark))
+                                .corner_radius(RADIUS_M)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(detail)
+                                                .monospace()
+                                                .size(TEXT_CAPTION)
+                                                .color(text_secondary(dark)),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                });
+                        },
+                    );
                 }
             }
             MsgKind::Error => {
-                ui.label(
-                    egui::RichText::new(&msg.text)
-                        .color(egui::Color32::from_rgb(255, 130, 130)),
-                );
+                egui::Frame::new()
+                    .fill(faint_bg(dark))
+                    .corner_radius(RADIUS_L)
+                    .stroke(egui::Stroke::new(1.0, danger_text(dark)))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                icon_text(glyph::ERROR, "✕").color(danger_text(dark)),
+                            );
+                            ui.label(
+                                egui::RichText::new(&msg.text)
+                                    .size(TEXT_UI)
+                                    .color(danger_text(dark)),
+                            );
+                        });
+                    });
             }
             MsgKind::System => {
-                ui.label(egui::RichText::new(&msg.text).small().weak().italics());
+                ui.horizontal(|ui| {
+                    ui.label(icon_text_size(glyph::INFO, "訊", 14.0).color(text_tertiary(dark)));
+                    ui.label(
+                        egui::RichText::new(&msg.text)
+                            .size(TEXT_CAPTION)
+                            .italics()
+                            .color(text_tertiary(dark)),
+                    );
+                });
             }
         }
     }
@@ -2791,13 +3461,13 @@ impl App {
         }
     }
 
-    /// Official-style model button + popup menu: the button shows
-    /// "model effort⌄"; the menu lists 模型 / 推理等級 / any other
+    /// Official-style model button + popup menu: the pill shows
+    /// "model effort" + chevron icon; the menu lists 模型 / 推理等級 / any other
     /// backend (plugin) config options, each expanding in place.
     fn model_picker(&mut self, ui: &mut egui::Ui) {
         let options = self.current_options();
         if options.options.is_empty() {
-            ui.label(egui::RichText::new("模型載入中…").small().weak());
+            ui.label(egui::RichText::new("模型載入中…").size(TEXT_CAPTION).color(text_tertiary(ui.visuals().dark_mode)));
             return;
         }
         let dark = ui.visuals().dark_mode;
@@ -2811,15 +3481,39 @@ impl App {
         if self.switching_model {
             label = "切換中…".to_owned();
         }
-        let chevron = if self.model_menu_open { "⌃" } else { "⌄" };
+        let label = truncate_to_width(&label, 300.0, TEXT_UI);
+        // Pill label + Segoe chevron (up while open, down closed).
+        let mut pill = egui::text::LayoutJob::default();
+        pill.append(
+            &label,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(TEXT_UI),
+                color: text_primary(dark),
+                valign: egui::Align::Center,
+                ..Default::default()
+            },
+        );
+        if icons_ready() {
+            pill.append(
+                if self.model_menu_open {
+                    glyph::CHEVRON_UP
+                } else {
+                    glyph::CHEVRON_DOWN
+                },
+                4.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::new(12.0, icon_family()),
+                    color: text_tertiary(dark),
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                },
+            );
+        }
         let response = ui.add(
-            egui::Button::new(
-                egui::RichText::new(format!("{label} {chevron}"))
-                    .size(14.0)
-                    .color(text_primary(dark)),
-            )
+            egui::Button::new(pill)
             .corner_radius(RADIUS_PILL)
-            .min_size(egui::vec2(0.0, 34.0))
+            .min_size(egui::vec2(0.0, CHIP_HEIGHT))
             .fill(if self.model_menu_open {
                 row_selected(dark)
             } else {
@@ -2865,13 +3559,13 @@ impl App {
             .width(340.0)
             .frame(
                 egui::Frame::new()
-                    .fill(with_alpha(card_bg(dark), menu_t))
+                    .fill(with_alpha(overlay_bg(dark), menu_t))
                     .corner_radius(RADIUS_L)
                     .stroke(egui::Stroke::new(
                         1.0,
-                        with_alpha(hairline(dark), menu_t),
+                        with_alpha(hairline_strong(dark), menu_t),
                     ))
-                    .shadow(soft_shadow_alpha(dark, menu_t))
+                    .shadow(elevation(dark, 2, menu_t))
                     .inner_margin(egui::Margin::symmetric(
                         SPACE_S as i8,
                         SPACE_S as i8,
@@ -2899,7 +3593,13 @@ impl App {
                         } else {
                             "重新整理模型"
                         };
-                        if menu_row(ui, refresh_label, "", false)
+                        if menu_row_icon(
+                            ui,
+                            Some((glyph::REFRESH, "↻")),
+                            refresh_label,
+                            "",
+                            false,
+                        )
                             && !self.refreshing_options
                         {
                             manual_refresh = true;
@@ -2911,7 +3611,13 @@ impl App {
                             return;
                         };
                         // Back row.
-                        if menu_row(ui, "‹ 返回", &opt.name, false) {
+                        if menu_row_icon(
+                            ui,
+                            Some((glyph::CHEVRON_LEFT, "‹")),
+                            "返回",
+                            &opt.name,
+                            false,
+                        ) {
                             section = None;
                             return;
                         }
@@ -2926,9 +3632,9 @@ impl App {
                                 .unwrap_or(0);
                             let mut idx =
                                 self.effort_drag.unwrap_or(current_idx as f32);
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_S);
                             ui.horizontal(|ui| {
-                                ui.add_space(8.0);
+                                ui.add_space(SPACE_S);
                                 ui.spacing_mut().slider_width = 220.0;
                                 let slider = ui.add(
                                     egui::Slider::new(
@@ -2943,7 +3649,7 @@ impl App {
                                     .name
                                     .clone();
                                 ui.label(
-                                    egui::RichText::new(shown).strong(),
+                                    strong_text(shown).size(TEXT_UI).color(text_primary(dark)),
                                 );
                                 if slider.dragged()
                                     || (slider.changed() && !slider.drag_stopped())
@@ -2966,16 +3672,22 @@ impl App {
                                     }
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_S);
                             ui.separator();
                         }
                         if opt.choices.len() > 8 {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.model_search)
-                                    .hint_text("搜尋…")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(SPACE_XS);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    icon_text(glyph::SEARCH, "搜")
+                                        .color(text_tertiary(dark)),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.model_search)
+                                        .hint_text("搜尋…")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                            ui.add_space(SPACE_S);
                         }
                         let query = self.model_search.trim().to_lowercase();
                         egui::ScrollArea::vertical()
@@ -2998,25 +3710,17 @@ impl App {
                                     if choice.group != last_group {
                                         if !choice.group.is_empty() {
                                             ui.add_space(SPACE_XS);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    &choice.group,
-                                                )
-                                                .small()
-                                                .weak(),
-                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(SPACE_M);
+                                                section_caption(ui, &choice.group);
+                                            });
                                         }
                                         last_group = choice.group.clone();
                                     }
                                     let selected = choice.value == opt.current;
-                                    let text = if selected {
-                                        format!("✓ {}", choice.name)
-                                    } else {
-                                        format!("   {}", choice.name)
-                                    };
                                     let width = ui.available_width();
                                     let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(width, 36.0),
+                                        egui::vec2(width, MENU_ROW_HEIGHT),
                                         egui::Sense::click(),
                                     );
                                     let hover_t = animate_bool(
@@ -3044,7 +3748,7 @@ impl App {
                                         ui.painter().rect_filled(
                                             rect,
                                             RADIUS_M,
-                                            row_selected(dark),
+                                            selection_tint(dark),
                                         );
                                     } else {
                                         if hover_t > 0.01 {
@@ -3061,25 +3765,43 @@ impl App {
                                             ui.painter().rect_filled(
                                                 rect,
                                                 RADIUS_M,
-                                                with_alpha(
-                                                    row_selected(dark),
-                                                    press_t,
-                                                ),
+                                                with_alpha(row_press(dark), press_t),
                                             );
                                         }
                                     }
+                                    if selected {
+                                        paint_icon(
+                                            ui.painter(),
+                                            egui::pos2(
+                                                rect.min.x + 18.0,
+                                                rect.center().y,
+                                            ),
+                                            glyph::CHECK,
+                                            "✓",
+                                            14.0,
+                                            accent_text(dark),
+                                        );
+                                    }
                                     ui.painter().text(
                                         egui::pos2(
-                                            rect.min.x + 14.0,
+                                            rect.min.x + 36.0,
                                             rect.center().y,
                                         ),
                                         egui::Align2::LEFT_CENTER,
-                                        &text,
-                                        egui::FontId::proportional(14.5),
+                                        &choice.name,
+                                        if selected {
+                                            strong_font_id(TEXT_UI)
+                                        } else {
+                                            egui::FontId::proportional(TEXT_UI)
+                                        },
                                         if selected {
                                             text_primary(dark)
                                         } else {
-                                            text_secondary(dark)
+                                            lerp_color(
+                                                text_secondary(dark),
+                                                text_primary(dark),
+                                                hover_t,
+                                            )
                                         },
                                     );
                                     if resp.clicked() && !selected {
@@ -3168,27 +3890,13 @@ impl App {
                 // fill/stroke/shadow alphas scale manually; contents
                 // fade via set_opacity below (child Uis inherit it).
                 egui::Frame::new()
-                    .fill(with_alpha(
-                        if dark {
-                            egui::Color32::from_rgb(36, 36, 36)
-                        } else {
-                            egui::Color32::from_rgb(250, 250, 250)
-                        },
-                        fade_t,
-                    ))
-                    .corner_radius(RADIUS_XL)
+                    .fill(with_alpha(overlay_bg(dark), fade_t))
+                    .corner_radius(RADIUS_MODAL)
                     .stroke(egui::Stroke::new(
                         1.0,
-                        with_alpha(
-                            if dark {
-                                egui::Color32::from_rgb(64, 64, 64)
-                            } else {
-                                egui::Color32::from_rgb(205, 205, 205)
-                            },
-                            fade_t,
-                        ),
+                        with_alpha(hairline_strong(dark), fade_t),
                     ))
-                    .shadow(soft_shadow_alpha(dark, fade_t))
+                    .shadow(elevation(dark, 3, fade_t))
                     .inner_margin(0.0),
             )
             .show(ctx, |ui| {
@@ -3208,8 +3916,8 @@ impl App {
                             egui::Frame::new()
                                 .fill(sidebar_bg(dark))
                                 .corner_radius(egui::CornerRadius {
-                                    nw: RADIUS_XL as u8,
-                                    sw: RADIUS_XL as u8,
+                                    nw: RADIUS_MODAL as u8,
+                                    sw: RADIUS_MODAL as u8,
                                     ne: 0,
                                     se: 0,
                                 })
@@ -3219,34 +3927,33 @@ impl App {
                                         ui.set_width(nav_w - 28.0);
                                         ui.set_height(size.y - 36.0);
                                         ui.label(
-                                            egui::RichText::new("設定")
-                                                .size(19.0)
-                                                .strong()
+                                            strong_text("設定")
+                                                .size(TEXT_SUBTITLE)
                                                 .color(text_primary(dark)),
                                         );
-                                        ui.add_space(18.0);
+                                        ui.add_space(SPACE_L);
                                         for (tab, glyph, fallback, label) in [
                                             (
                                                 SettingsTab::General,
-                                                "\u{E713}",
+                                                glyph::SETTINGS,
                                                 "一",
                                                 "一般",
                                             ),
                                             (
                                                 SettingsTab::Interface,
-                                                "\u{E771}",
+                                                glyph::INTERFACE,
                                                 "介",
                                                 "介面",
                                             ),
                                             (
                                                 SettingsTab::Backend,
-                                                "\u{E839}",
+                                                glyph::BACKEND,
                                                 "後",
                                                 "後端",
                                             ),
                                             (
                                                 SettingsTab::About,
-                                                "\u{E897}",
+                                                glyph::ABOUT,
                                                 "關",
                                                 "關於",
                                             ),
@@ -3260,7 +3967,7 @@ impl App {
                                             ) {
                                                 self.settings_tab = tab;
                                             }
-                                            ui.add_space(2.0);
+                                            ui.add_space(SPACE_XS);
                                         }
                                     });
                                 });
@@ -3287,9 +3994,8 @@ impl App {
                                                 SettingsTab::About => "關於",
                                             };
                                             ui.label(
-                                                egui::RichText::new(title)
-                                                    .size(20.0)
-                                                    .strong()
+                                                strong_text(title.to_owned())
+                                                    .size(TEXT_TITLE)
                                                     .color(text_primary(dark)),
                                             );
                                             ui.with_layout(
@@ -3298,10 +4004,7 @@ impl App {
                                                 ),
                                                 |ui| {
                                                     if ui
-                                                        .button(icon_text(
-                                                            "\u{E711}",
-                                                            "✕",
-                                                        ))
+                                                        .button(icon_text(glyph::CANCEL, "✕"))
                                                         .on_hover_text("關閉")
                                                         .clicked()
                                                     {
@@ -3310,7 +4013,7 @@ impl App {
                                                 },
                                             );
                                         });
-                                        ui.add_space(14.0);
+                                        ui.add_space(SPACE_L);
                                         egui::ScrollArea::vertical()
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
@@ -3395,14 +4098,14 @@ impl App {
     }
 
     fn settings_interface(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(egui::RichText::new("外觀").strong());
-        ui.add_space(8.0);
+        ui.label(strong_text("外觀").size(TEXT_SUBTITLE).color(text_primary(ui.visuals().dark_mode)));
+        ui.add_space(SPACE_S);
         let card_w = ((ui.available_width() - 30.0) / 3.0).clamp(96.0, 150.0);
         ui.horizontal(|ui| {
             for (value, glyph, fallback, label) in [
-                ("light", "\u{E706}", "☀", "淺色"),
-                ("dark", "\u{E708}", "☾", "深色"),
-                ("system", "\u{E7F4}", "系", "跟隨系統"),
+                ("light", glyph::LIGHT, "☀", "淺色"),
+                ("dark", glyph::DARK, "☾", "深色"),
+                ("system", glyph::SYSTEM, "系", "跟隨系統"),
             ] {
                 if theme_card(
                     ui,
@@ -3417,10 +4120,10 @@ impl App {
                     self.config.save();
                     ctx.set_visuals(visuals_for(value, ctx));
                 }
-                ui.add_space(10.0);
+                ui.add_space(SPACE_S);
             }
         });
-        ui.add_space(18.0);
+        ui.add_space(SPACE_L);
         settings_card(ui, |ui| {
             setting_row(
                 ui,
@@ -3456,8 +4159,8 @@ impl App {
             if self.config.renderer != self.startup_renderer {
                 ui.label(
                     egui::RichText::new("渲染方式已變更，重啟程式後生效。")
-                        .small()
-                        .color(ACCENT),
+                        .size(TEXT_CAPTION)
+                        .color(accent_text(ui.visuals().dark_mode)),
                 );
             }
             ui.separator();
@@ -3523,21 +4226,21 @@ impl App {
                 }
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(SPACE_L);
         settings_card(ui, |ui| {
-            ui.label(egui::RichText::new("手動指定 dsh 路徑").strong());
+            ui.label(strong_text("手動指定 dsh 路徑").size(TEXT_SUBTITLE).color(text_primary(ui.visuals().dark_mode)));
             ui.label(
                 egui::RichText::new("留空 = 自動偵測")
-                    .small()
+                    .size(TEXT_CAPTION)
                     .weak(),
             );
-            ui.add_space(6.0);
+            ui.add_space(SPACE_S);
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.backend_override)
                     .hint_text("例如 C:\\…\\dsh.cmd")
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(8.0);
+            ui.add_space(SPACE_S);
             ui.horizontal(|ui| {
                 if ui.button("儲存並重新連接").clicked() {
                     self.config.save();
@@ -3547,42 +4250,50 @@ impl App {
                     open_url(INSTALL_URL);
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_S);
             ui.label(
                 egui::RichText::new(
                     "模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
                 )
-                .small()
+                .size(TEXT_CAPTION)
                 .weak(),
             );
         });
-        ui.add_space(14.0);
+        ui.add_space(SPACE_L);
         settings_card(ui, |ui| {
-            ui.label(egui::RichText::new("工作區").strong());
+            ui.label(strong_text("工作區").size(TEXT_SUBTITLE).color(text_primary(ui.visuals().dark_mode)));
             ui.label(
-                egui::RichText::new("新對話的起始資料夾，留空 = 使用者家目錄")
-                    .small()
-                    .weak(),
+                egui::RichText::new(
+                    "新對話與檔案瀏覽的起始資料夾；預設為文件資料夾下的 deepseek-harness，留空 = 使用該預設",
+                )
+                .size(TEXT_CAPTION)
+                .weak(),
             );
-            ui.add_space(6.0);
+            ui.add_space(SPACE_S);
             ui.add(
                 egui::TextEdit::singleline(&mut self.config.workspace)
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(8.0);
+            ui.add_space(SPACE_S);
             ui.horizontal(|ui| {
                 if ui.button("選擇資料夾").clicked() {
                     self.pick_workspace(ctx);
                 }
                 if ui.button("儲存").clicked() {
                     self.config.save();
+                    // Keep the file browser rooted at the workspace
+                    // actually in effect (empty = the default).
+                    let root = PathBuf::from(self.workspace());
+                    if let Some(browser) = &mut self.file_browser {
+                        browser.set_root(root);
+                    }
                     self.settings_status = "已儲存".to_owned();
                 }
                 ui.label(&self.settings_status);
             });
         });
         if !self.log_lines.is_empty() {
-            ui.add_space(14.0);
+            ui.add_space(SPACE_L);
             egui::CollapsingHeader::new("後端日誌").show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(200.0)
@@ -3590,7 +4301,7 @@ impl App {
                     .show(ui, |ui| {
                         for line in &self.log_lines {
                             ui.label(
-                                egui::RichText::new(line).small().monospace(),
+                                egui::RichText::new(line).size(TEXT_CAPTION).monospace(),
                             );
                         }
                     });
@@ -3599,6 +4310,9 @@ impl App {
     }
 
     fn settings_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Update buttons inside the card record their action here;
+        // it runs after the card closure releases its borrow.
+        let mut action: Option<UpdateAction> = None;
         settings_card(ui, |ui| {
             setting_row(
                 ui,
@@ -3609,56 +4323,183 @@ impl App {
                 },
             );
             ui.separator();
+            // Snapshot the update state so the card closure can
+            // record a clicked action without borrowing self; the
+            // action runs after the card, below.
+            let checking = matches!(self.update_state, UpdateState::Checking);
+            let check_error = match &self.update_state {
+                UpdateState::Done(Err(e)) => Some(e.clone()),
+                _ => None,
+            };
+            let info = match &self.update_state {
+                UpdateState::Done(Ok(info)) => Some(info.clone()),
+                _ => None,
+            };
+            let download = self.update_download.clone();
+            let busy = checking
+                || matches!(
+                    download,
+                    UpdateDownloadState::Downloading { .. }
+                        | UpdateDownloadState::Installing
+                );
             setting_row(ui, "檢查更新", "向 GitHub 查詢最新 release", |ui| {
-                let checking =
-                    matches!(self.update_state, UpdateState::Checking);
                 if ui
-                    .add_enabled(!checking, egui::Button::new("檢查更新"))
+                    .add_enabled(!busy, egui::Button::new("檢查更新"))
                     .clicked()
                 {
-                    self.start_update_check(ctx);
+                    action = Some(UpdateAction::Check);
                 }
             });
-            match &self.update_state {
-                UpdateState::Idle => {}
-                UpdateState::Checking => {
-                    ui.label(
-                        egui::RichText::new("檢查中…").small().weak(),
-                    );
-                }
-                UpdateState::Done(Ok(info)) => {
-                    if info.newer {
-                        ui.horizontal(|ui| {
+            if checking {
+                ui.label(egui::RichText::new("檢查中…").size(TEXT_CAPTION).weak());
+            }
+            if let Some(e) = &check_error {
+                ui.label(
+                    egui::RichText::new(format!("檢查失敗：{e}"))
+                        .size(TEXT_CAPTION)
+                        .color(danger_text(ui.visuals().dark_mode)),
+                );
+            }
+            if let Some(info) = &info {
+                if info.newer {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "有新版本 {}",
+                                info.tag
+                            ))
+                            .color(accent_text(ui.visuals().dark_mode)),
+                        );
+                        if ui.button("開啟 release 頁").clicked() {
+                            open_url(&info.url);
+                        }
+                    });
+                    match &download {
+                        UpdateDownloadState::Idle => match &info.setup {
+                            Some(_) => {
+                                if ui.button("下載並更新").clicked() {
+                                    action = Some(UpdateAction::Download);
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "此 release 沒有 *-Setup.exe 安裝檔，無法自動更新，請到 release 頁手動下載。",
+                                    )
+                                    .size(TEXT_CAPTION)
+                                    .color(danger_text(ui.visuals().dark_mode)),
+                                );
+                            }
+                        },
+                        UpdateDownloadState::Downloading {
+                            downloaded,
+                            total,
+                        } => {
+                            if *total > 0 {
+                                let frac = (*downloaded as f32
+                                    / *total as f32)
+                                    .clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(320.0)
+                                        .text(format!(
+                                            "下載中… {} / {}（{}%）",
+                                            format_bytes(*downloaded),
+                                            format_bytes(*total),
+                                            (frac * 100.0) as u32
+                                        )),
+                                );
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(format!(
+                                        "下載中… 已下載 {}",
+                                        format_bytes(*downloaded)
+                                    ));
+                                });
+                            }
+                        }
+                        UpdateDownloadState::Downloaded(path) => {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "有新版本 {}",
-                                    info.tag
+                                    "下載完成：{}",
+                                    path.display()
                                 ))
-                                .color(ACCENT),
+                                .size(TEXT_CAPTION)
+                                .weak(),
                             );
-                            if ui.button("開啟 release 頁").clicked() {
-                                open_url(&info.url);
+                            if ui.button("立即安裝並重新啟動").clicked() {
+                                action =
+                                    Some(UpdateAction::Install(path.clone()));
                             }
-                        });
-                    } else {
-                        ui.label(format!(
-                            "已是最新版本（最新 release：{}）",
-                            info.tag
-                        ));
+                            #[cfg(not(windows))]
+                            ui.label(
+                                egui::RichText::new(
+                                    "此平台不支援自動安裝（安裝檔為 Windows Inno Setup），只能下載。",
+                                )
+                                .size(TEXT_CAPTION)
+                                .weak(),
+                            );
+                        }
+                        UpdateDownloadState::Failed {
+                            message,
+                            downloaded,
+                        } => {
+                            ui.label(
+                                egui::RichText::new(message.clone())
+                                    .size(TEXT_CAPTION)
+                                    .color(danger_text(ui.visuals().dark_mode)),
+                            );
+                            // Retry the step that actually failed:
+                            // re-run a downloaded installer, or
+                            // download again.
+                            match downloaded {
+                                Some(path) => {
+                                    if ui
+                                        .button("立即安裝並重新啟動")
+                                        .clicked()
+                                    {
+                                        action = Some(UpdateAction::Install(
+                                            path.clone(),
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    if info.setup.is_some()
+                                        && ui.button("下載並更新").clicked()
+                                    {
+                                        action =
+                                            Some(UpdateAction::Download);
+                                    }
+                                }
+                            }
+                        }
+                        UpdateDownloadState::Installing => {
+                            ui.label(
+                                "安裝程式已啟動，正在關閉程式以完成更新…",
+                            );
+                        }
                     }
-                }
-                UpdateState::Done(Err(e)) => {
-                    ui.label(
-                        egui::RichText::new(format!("檢查失敗：{e}"))
-                            .small()
-                            .color(egui::Color32::from_rgb(255, 130, 130)),
-                    );
+                } else {
+                    ui.label(format!(
+                        "已是最新版本（最新 release：{}）",
+                        info.tag
+                    ));
                 }
             }
         });
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new("致謝").strong());
-        ui.add_space(8.0);
+        if let Some(action) = action {
+            match action {
+                UpdateAction::Check => self.start_update_check(ctx),
+                UpdateAction::Download => self.start_update_download(ctx),
+                UpdateAction::Install(path) => {
+                    self.install_update(ctx, &path)
+                }
+            }
+        }
+        ui.add_space(SPACE_L);
+        ui.label(strong_text("致謝").size(TEXT_SUBTITLE).color(text_primary(ui.visuals().dark_mode)));
+        ui.add_space(SPACE_S);
         settings_card(ui, |ui| {
             let credits = [
                 (
@@ -3698,6 +4539,7 @@ impl App {
     /// Real update check: GitHub Releases API on a worker thread.
     fn start_update_check(&mut self, ctx: &egui::Context) {
         self.update_state = UpdateState::Checking;
+        self.update_download = UpdateDownloadState::Idle;
         let tx = self.app_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3705,6 +4547,132 @@ impl App {
             let _ = tx.send(AppEvent::UpdateChecked(result));
             ctx.request_repaint();
         });
+    }
+
+    /// Stream the release's *-Setup.exe to the temp folder on a
+    /// worker thread, reporting progress over the app channel so
+    /// the UI never blocks on the network.
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        let asset = match &self.update_state {
+            UpdateState::Done(Ok(info)) if info.newer => info.setup.clone(),
+            _ => None,
+        };
+        let Some(asset) = asset else {
+            self.update_download = UpdateDownloadState::Failed {
+                message: "下載失敗：此 release 沒有 *-Setup.exe 安裝檔，無法自動更新。".to_owned(),
+                downloaded: None,
+            };
+            return;
+        };
+        self.update_download = UpdateDownloadState::Downloading {
+            downloaded: 0,
+            total: asset.size,
+        };
+        let tx = self.app_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let mut last_sent = std::time::Instant::now()
+                - std::time::Duration::from_millis(200);
+            let mut last_bytes = 0u64;
+            let result = download_setup(&asset, &mut |downloaded, total| {
+                // Throttle: at most ~10 progress events/sec, plus
+                // one per 256 KiB on fast links.
+                if last_sent.elapsed() >= std::time::Duration::from_millis(100)
+                    || downloaded - last_bytes >= 256 * 1024
+                {
+                    last_sent = std::time::Instant::now();
+                    last_bytes = downloaded;
+                    let _ = progress_tx.send(AppEvent::UpdateDownloadProgress {
+                        downloaded,
+                        total,
+                    });
+                    progress_ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(AppEvent::UpdateDownloaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Run the downloaded Inno Setup installer silently, then
+    /// close this app so the installer can replace the exe; a
+    /// hidden helper waits for the installer and relaunches the
+    /// (updated) exe. The installer's own postinstall launch is
+    /// `skipifsilent`, so without the helper nothing would restart.
+    fn install_update(&mut self, ctx: &egui::Context, setup: &std::path::Path) {
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            self.update_download = UpdateDownloadState::Failed {
+                message: format!(
+                    "此平台不支援自動安裝（安裝檔為 Windows Inno Setup）：{}",
+                    setup.display()
+                ),
+                downloaded: Some(setup.to_path_buf()),
+            };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let installer = match std::process::Command::new(setup)
+                .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    self.update_download = UpdateDownloadState::Failed {
+                        message: format!(
+                            "啟動安裝程式失敗（{}）：{e}",
+                            setup.display()
+                        ),
+                        downloaded: Some(setup.to_path_buf()),
+                    };
+                    return;
+                }
+            };
+            // Relaunch target: normally this very exe, replaced in
+            // place. A portable copy (no Inno uninstaller beside
+            // it) instead relaunches the default install location
+            // the silent installer just wrote to.
+            let relaunch = relaunch_exe_path();
+            let helper = relaunch.as_ref().and_then(|exe| {
+                spawn_restart_helper(installer.id(), exe).ok()
+            });
+            if helper.is_none() {
+                // The installer is already running; keep the app
+                // open showing the truth. Its CloseApplications
+                // will close us when it needs the exe.
+                self.update_download = UpdateDownloadState::Failed {
+                    message: "安裝程式已啟動，但自動重新啟動失敗；安裝完成後請手動開啟程式。".to_owned(),
+                    downloaded: None,
+                };
+                // Detach: dropping the Child handle does not kill
+                // the installer.
+                drop(installer);
+                return;
+            }
+            self.update_download = UpdateDownloadState::Installing;
+            self.config.save();
+            // Shut our children down before closing: dropping the
+            // ACP client closes the backend's stdin (its exit
+            // signal, same as reconnect), and replacing the
+            // terminal drops it, killing the shell. Mark the
+            // backend's Disconnected as stale and cancel any
+            // pending auto-retry so nothing respawns a backend
+            // while the installer replaces the exe.
+            if self.client.is_some() && !self.backend_disconnected {
+                self.stale_disconnects_expected += 1;
+            }
+            self.auto_retry_pending = false;
+            self.retry_token += 1;
+            self.client = None;
+            self.terminal = terminal::Terminal::new();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -3732,15 +4700,17 @@ fn settings_modal_layout(screen: egui::Vec2) -> (egui::Vec2, f32) {
 
 /// One settings group card: rounded fill, hairline stroke, padded rows.
 fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .corner_radius(RADIUS_M)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+    let dark = ui.visuals().dark_mode;
+    let card = egui::Frame::new()
+        .fill(faint_bg(dark))
+        .corner_radius(RADIUS_L)
+        .stroke(egui::Stroke::new(1.0, hairline(dark)))
         .inner_margin(egui::Margin::symmetric(SPACE_L as i8, SPACE_M as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
         });
+    paint_top_highlight(ui.painter(), card.response.rect, RADIUS_L, dark);
 }
 
 /// Card row: title + description on the left, control on the right.
@@ -3754,9 +4724,9 @@ fn setting_row(
         // Narrow modal: title/description above, control below,
         // instead of squeezing both into one row.
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(title).size(14.5));
+            ui.label(strong_text(title.to_owned()).size(TEXT_UI).color(text_primary(ui.visuals().dark_mode)));
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).small().weak());
+                ui.label(egui::RichText::new(desc).size(TEXT_CAPTION).color(text_tertiary(ui.visuals().dark_mode)));
             }
             ui.add_space(SPACE_XS);
             control(ui);
@@ -3766,9 +4736,9 @@ fn setting_row(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 240.0).max(160.0));
-            ui.label(egui::RichText::new(title).size(14.5));
+            ui.label(strong_text(title.to_owned()).size(TEXT_UI).color(text_primary(ui.visuals().dark_mode)));
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).small().weak());
+                ui.label(egui::RichText::new(desc).size(TEXT_CAPTION).color(text_tertiary(ui.visuals().dark_mode)));
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3803,36 +4773,33 @@ fn theme_card(
         ANIM_PRESS,
     );
     let painter = ui.painter();
-    painter.rect_filled(rect, RADIUS_M, ui.visuals().faint_bg_color);
+    painter.rect_filled(rect, RADIUS_L, faint_bg(dark));
     if selected {
-        painter.rect_filled(rect, RADIUS_M, row_selected(dark));
+        painter.rect_filled(rect, RADIUS_L, selection_tint(dark));
     } else {
         if hover_t > 0.01 {
-            painter.rect_filled(rect, RADIUS_M, with_alpha(row_hover(dark), hover_t));
+            painter.rect_filled(rect, RADIUS_L, with_alpha(row_hover(dark), hover_t));
         }
         if press_t > 0.01 {
-            painter.rect_filled(
-                rect,
-                RADIUS_M,
-                with_alpha(row_selected(dark), press_t),
-            );
+            painter.rect_filled(rect, RADIUS_L, with_alpha(row_press(dark), press_t));
         }
     }
     if selected {
         painter.rect_stroke(
             rect,
-            RADIUS_M,
-            egui::Stroke::new(1.5, ACCENT),
+            RADIUS_L,
+            egui::Stroke::new(1.5, accent_text(dark)),
             egui::StrokeKind::Inside,
         );
     }
+    paint_top_highlight(painter, rect, RADIUS_L, dark);
     let color = text_primary(dark);
-    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+    if icons_ready() {
         painter.text(
             egui::pos2(rect.center().x, rect.center().y - 14.0),
             egui::Align2::CENTER_CENTER,
             glyph,
-            egui::FontId::new(22.0, egui::FontFamily::Name("icons".into())),
+            egui::FontId::new(22.0, icon_family()),
             color,
         );
     } else {
@@ -3840,7 +4807,7 @@ fn theme_card(
             egui::pos2(rect.center().x, rect.center().y - 14.0),
             egui::Align2::CENTER_CENTER,
             fallback,
-            egui::FontId::proportional(20.0),
+            egui::FontId::proportional(TEXT_TITLE),
             color,
         );
     }
@@ -3848,25 +4815,38 @@ fn theme_card(
         egui::pos2(rect.center().x, rect.center().y + 18.0),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(14.0),
+        if selected {
+            strong_font_id(TEXT_UI)
+        } else {
+            egui::FontId::proportional(TEXT_UI)
+        },
         color,
     );
     response.clicked()
 }
 
-/// GET the latest GitHub release and compare its tag with our version.
-fn check_latest_release() -> Result<UpdateInfo, String> {
-    // native-tls (Schannel on Windows) must be selected explicitly;
-    // ureq's default provider is rustls, which we don't compile in.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// ureq agent for GitHub, same native-tls setup as plugins.rs
+/// (Schannel on Windows; ureq's default rustls is not compiled in).
+/// HTTP error statuses come back as responses so callers can tell
+/// a 404 ("尚無 release") apart from a network failure.
+fn github_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(30)))
         .build()
-        .into();
+        .into()
+}
+
+/// GET the latest GitHub release and compare its tag with our version.
+fn check_latest_release() -> Result<UpdateInfo, String> {
+    let agent = github_agent();
     let mut response = agent
         .get(
             "https://api.github.com/repos/syuankai/Deepseek-harness-with-rust/releases/latest",
@@ -3877,20 +4857,273 @@ fn check_latest_release() -> Result<UpdateInfo, String> {
         )
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("連線 GitHub 失敗：{e}"))?;
+    let status = response.status().as_u16();
     let text = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| e.to_string())?;
-    let json: Value =
-        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        .map_err(|e| format!("讀取 GitHub 回應失敗：{e}"))?;
+    if status == 404 {
+        return Err(
+            "尚無 release（GitHub 回應 404，尚未發布任何 release）".to_owned(),
+        );
+    }
+    if status != 200 {
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|j| j["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| text.chars().take(200).collect());
+        return Err(format!("GitHub 回應 HTTP {status}：{detail}"));
+    }
+    let json: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("解析 GitHub 回應失敗：{e}"))?;
+    parse_release(&json)
+}
+
+/// Tag, page URL, newer-than-us, and the *-Setup.exe asset (if any)
+/// out of a GitHub release JSON object.
+fn parse_release(json: &Value) -> Result<UpdateInfo, String> {
     let tag = json["tag_name"]
         .as_str()
         .ok_or_else(|| "回應缺少 tag_name".to_owned())?
         .to_owned();
     let url = json["html_url"].as_str().unwrap_or_default().to_owned();
     let newer = parse_semver(&tag) > parse_semver(env!("CARGO_PKG_VERSION"));
-    Ok(UpdateInfo { tag, url, newer })
+    let setup = pick_setup_asset(json);
+    Ok(UpdateInfo {
+        tag,
+        url,
+        newer,
+        setup,
+    })
+}
+
+/// The installer asset: `DeepseekHarnessRust-<version>-Setup.exe`
+/// (installer OutputBaseFilename), falling back to any
+/// `*-Setup.exe`. The plain exe asset is never picked.
+fn pick_setup_asset(json: &Value) -> Option<SetupAsset> {
+    let assets = json["assets"].as_array()?;
+    let mut fallback: Option<SetupAsset> = None;
+    for asset in assets {
+        let name = asset["name"].as_str().unwrap_or_default();
+        if !name.to_ascii_lowercase().ends_with("-setup.exe") {
+            continue;
+        }
+        let download_url = asset["browser_download_url"]
+            .as_str()
+            .unwrap_or_default();
+        if download_url.is_empty() {
+            continue;
+        }
+        let candidate = SetupAsset {
+            name: name.to_owned(),
+            download_url: download_url.to_owned(),
+            size: asset["size"].as_u64().unwrap_or(0),
+        };
+        if name.starts_with("DeepseekHarnessRust-") {
+            return Some(candidate);
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate);
+        }
+    }
+    fallback
+}
+
+/// Where a downloaded installer lands: a dedicated folder under
+/// the system temp dir. The asset name is reduced to its final
+/// path component so a hostile/odd name cannot escape the folder.
+fn setup_download_path(asset_name: &str) -> PathBuf {
+    let file_name = std::path::Path::new(asset_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or_else(|| "DeepseekHarnessRust-Setup.exe".to_owned());
+    std::env::temp_dir()
+        .join("deepseek-harness-rust-update")
+        .join(file_name)
+}
+
+/// Stream the installer to the temp folder, calling `progress`
+/// with (downloaded, total) as bytes arrive. Downloads to a
+/// `.part` sibling first and renames on success, so a partial
+/// file is never mistaken for a complete installer; the byte
+/// count is verified against the asset size / Content-Length
+/// when either is known.
+fn download_setup(
+    asset: &SetupAsset,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    use std::io::{Read, Write};
+    if !asset.download_url.starts_with("https://") {
+        return Err(format!(
+            "下載失敗：安裝檔網址不是 https：{}",
+            asset.download_url
+        ));
+    }
+    let dest = setup_download_path(&asset.name);
+    let dir = dest
+        .parent()
+        .ok_or_else(|| "下載失敗：暫存路徑不完整".to_owned())?
+        .to_path_buf();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("建立暫存資料夾 {} 失敗：{e}", dir.display()))?;
+    let part = dest.with_extension("exe.part");
+
+    let agent = github_agent();
+    let mut response = agent
+        .get(&asset.download_url)
+        .header(
+            "User-Agent",
+            concat!("deepseek-harness-rust/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|e| format!("下載連線失敗：{e}"))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!(
+            "下載失敗：GitHub 回應 HTTP {status}（{}）",
+            asset.name
+        ));
+    }
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total = if asset.size > 0 {
+        asset.size
+    } else {
+        content_length
+    };
+
+    let result = (|| -> Result<u64, String> {
+        let mut file = std::fs::File::create(&part).map_err(|e| {
+            format!("寫入暫存檔 {} 失敗：{e}", part.display())
+        })?;
+        let mut reader = response.body_mut().as_reader();
+        let mut downloaded = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("下載讀取失敗：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| {
+                format!("寫入暫存檔 {} 失敗：{e}", part.display())
+            })?;
+            downloaded += n as u64;
+            progress(downloaded, total);
+        }
+        file.flush()
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("寫入暫存檔 {} 失敗：{e}", part.display()))?;
+        Ok(downloaded)
+    })();
+    let downloaded = match result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    if total > 0 && downloaded != total {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "下載不完整：收到 {}，應為 {}，已捨棄",
+            format_bytes(downloaded),
+            format_bytes(total)
+        ));
+    }
+    // Replace any installer left from an earlier attempt.
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(&part, &dest).map_err(|e| {
+        format!(
+            "將下載檔移到 {} 失敗：{e}",
+            dest.display()
+        )
+    })?;
+    progress(downloaded, total);
+    Ok(dest)
+}
+
+/// Human byte count for the download progress line.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Which exe the restart helper relaunches after a silent install:
+/// this exe when it is an installed copy (Inno's unins000.exe sits
+/// beside it, so the installer replaced it in place), otherwise
+/// the installer's default location
+/// (%LOCALAPPDATA%\Programs\DeepseekHarnessRust).
+#[cfg(windows)]
+fn relaunch_exe_path() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let installed_copy = current
+        .parent()
+        .map(|dir| dir.join("unins000.exe").is_file())
+        .unwrap_or(false);
+    if installed_copy {
+        return Some(current);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(|local| {
+            PathBuf::from(local)
+                .join("Programs")
+                .join("DeepseekHarnessRust")
+                .join("deepseek-harness-rust.exe")
+        })
+        .or(Some(current))
+}
+
+/// Hidden PowerShell helper: wait for the installer process to
+/// exit, then relaunch the app (only on installer success, or if
+/// it already exited before we could observe it). Detached, so it
+/// survives this app closing.
+#[cfg(windows)]
+fn spawn_restart_helper(
+    installer_pid: u32,
+    exe: &std::path::Path,
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ok = $true; \
+         try {{ $p = Get-Process -Id {installer_pid} -ErrorAction Stop; \
+                $p.WaitForExit(); \
+                if ($p.ExitCode -ne 0) {{ $ok = $false }} }} catch {{ }}; \
+         if ($ok) {{ Start-Process -FilePath '{exe}' }}"
+    );
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
 }
 
 /// "v0.5.0" / "0.5.0" -> (0, 5, 0); non-numeric parts count as 0.
@@ -3907,14 +5140,16 @@ fn parse_semver(text: &str) -> (u64, u64, u64) {
     )
 }
 
-/// Apply the base UI font size to egui's text styles.
+/// Apply the base UI font size to egui's text styles, keeping the
+/// type ladder proportions (display/title/subtitle are explicit at
+/// their call sites; this scales the ambient styles).
 fn apply_font_size(ctx: &egui::Context, size: f32) {
     let size = size.clamp(12.0, 20.0);
     ctx.global_style_mut(|style| {
         for (text_style, font) in style.text_styles.iter_mut() {
             font.size = match text_style {
-                egui::TextStyle::Heading => size + 8.0,
-                egui::TextStyle::Small => (size - 2.5).max(9.0),
+                egui::TextStyle::Heading => size + 6.0,
+                egui::TextStyle::Small => (size - 2.0).max(10.0),
                 egui::TextStyle::Monospace => size - 1.0,
                 _ => size,
             };
@@ -3922,85 +5157,106 @@ fn apply_font_size(ctx: &egui::Context, size: f32) {
     });
 }
 
-/// Microsoft JhengHei first (memory-mapped, not copied into RAM), then the
-/// bundled defaults, then the system font provider as final fallback.
-fn install_fonts(ctx: &egui::Context, use_msjh: bool) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates: Vec<PathBuf> = {
-        #[allow(unused_mut)]
-        let mut v = Vec::new();
-        #[cfg(windows)]
-        {
-            let windir = std::env::var_os("WINDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            for name in ["msjh.ttc", "msjhbd.ttc", "msjhl.ttc"] {
-                v.push(windir.join("Fonts").join(name));
-            }
-        }
-        v
+/// Memory-map one system font file into the definitions.
+/// Returns false when the file is missing/unmappable (never fatal:
+/// every family has a fallback behind it).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn load_mmap_font(
+    fonts: &mut egui::FontDefinitions,
+    key: &str,
+    path: &std::path::Path,
+) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
     };
-    for path in candidates {
-        if !use_msjh {
-            break;
-        }
-        if let Ok(file) = std::fs::File::open(&path) {
-            // SAFETY: system font file, read-only mapping; we never write it.
-            if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                fonts.font_data.insert(
-                    "msjh".to_owned(),
-                    std::sync::Arc::new(egui::FontData::from_blob(std::sync::Arc::new(mmap), 0)),
-                );
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, "msjh".to_owned());
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Monospace)
-                    .or_default()
-                    .push("msjh".to_owned());
-                break;
-            }
-        }
-    }
-    // Segoe Fluent Icons (Windows 11 system icon font). Officially used
-    // via WinUI/XAML FontIcon, but it is just a font file: memory-map it
-    // and render its PUA glyphs as text. Falls back to Segoe MDL2 Assets
-    // (Windows 10), then to hand-drawn vector icons.
+    // SAFETY: system font file, read-only mapping; we never write it.
+    let Ok(mmap) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        return false;
+    };
+    fonts.font_data.insert(
+        key.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_blob(std::sync::Arc::new(mmap), 0)),
+    );
+    true
+}
+
+/// Fonts, all memory-mapped system faces (nothing copied into RAM,
+/// nothing bundled):
+/// - Proportional: Segoe UI (Latin) first, Microsoft JhengHei
+///   behind it for CJK, then egui's bundled defaults.
+/// - "semibold" family: Segoe UI Semibold, then JhengHei Bold,
+///   then JhengHei — real weight for titles/selected rows instead
+///   of one weight everywhere. strong_text() uses it when loaded.
+/// - "icons" family: Segoe Fluent Icons (Win11), falling back to
+///   Segoe MDL2 Assets (Win10), then to text/hand-drawn fallbacks.
+/// `use_msjh` false (config "system") skips the Segoe/JhengHei
+/// forcing and keeps egui's defaults + system font provider.
+fn install_fonts(ctx: &egui::Context, use_msjh: bool) {
+    #[allow(unused_mut)] // mut only used on Windows
+    let mut fonts = egui::FontDefinitions::default();
+    ICON_FONT_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+    SEMIBOLD_READY.store(false, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     {
         let windir = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let dir = windir.join("Fonts");
+        if use_msjh {
+            let has_segoe = load_mmap_font(&mut fonts, "segoe-ui", &dir.join("segoeui.ttf"));
+            let has_msjh = load_mmap_font(&mut fonts, "msjh", &dir.join("msjh.ttc"));
+            let prop = fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default();
+            // Insert in reverse so Segoe UI ends up first, JhengHei
+            // right behind it as the CJK fallback.
+            if has_msjh {
+                prop.insert(0, "msjh".to_owned());
+            }
+            if has_segoe {
+                prop.insert(0, "segoe-ui".to_owned());
+            }
+            if has_msjh {
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push("msjh".to_owned());
+            }
+            // Semibold family: seguisb -> msjhbd -> msjh (the last
+            // also covers CJK glyphs seguisb does not have).
+            let mut semibold: Vec<String> = Vec::new();
+            if load_mmap_font(&mut fonts, "segoe-semibold", &dir.join("seguisb.ttf")) {
+                semibold.push("segoe-semibold".to_owned());
+            }
+            if load_mmap_font(&mut fonts, "msjh-bold", &dir.join("msjhbd.ttc")) {
+                semibold.push("msjh-bold".to_owned());
+            }
+            if !semibold.is_empty() {
+                SEMIBOLD_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if has_msjh {
+                semibold.push("msjh".to_owned());
+            }
+            if !semibold.is_empty() {
+                fonts.families.insert(semibold_family(), semibold);
+            }
+        }
         for name in ["SegoeIcons.ttf", "segmdl2.ttf"] {
-            let path = windir.join("Fonts").join(name);
-            if let Ok(file) = std::fs::File::open(&path) {
-                // SAFETY: system font file, read-only mapping.
-                if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                    fonts.font_data.insert(
-                        "segoe-icons".to_owned(),
-                        std::sync::Arc::new(egui::FontData::from_blob(
-                            std::sync::Arc::new(mmap),
-                            0,
-                        )),
-                    );
-                    fonts.families.insert(
-                        egui::FontFamily::Name("icons".into()),
-                        vec!["segoe-icons".to_owned()],
-                    );
-                    ICON_FONT_READY.store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
+            if load_mmap_font(&mut fonts, "segoe-icons", &dir.join(name)) {
+                fonts
+                    .families
+                    .insert(icon_family(), vec!["segoe-icons".to_owned()]);
+                ICON_FONT_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
             }
         }
     }
+    #[cfg(not(windows))]
+    let _ = use_msjh;
     ctx.set_fonts(fonts);
 }
-
-static ICON_FONT_READY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> eframe::Result {
     // Config is read up front: the renderer choice must be known before
@@ -4116,5 +5372,66 @@ mod tests {
         assert_eq!(size.x, 328.0);
         assert!(nav < 160.0);
         assert!(size.x - nav > nav);
+    }
+
+    #[test]
+    fn release_picks_setup_asset_not_plain_exe() {
+        let info = parse_release(&json!({
+            "tag_name": "v99.0.0",
+            "html_url": "https://example.invalid/release",
+            "assets": [
+                {"name": "deepseek-harness-rust.exe", "size": 10,
+                 "browser_download_url": "https://example.invalid/plain.exe"},
+                {"name": "Other-1.0-Setup.exe", "size": 20,
+                 "browser_download_url": "https://example.invalid/other.exe"},
+                {"name": "DeepseekHarnessRust-99.0.0-Setup.exe", "size": 30,
+                 "browser_download_url": "https://example.invalid/setup.exe"}
+            ]
+        }))
+        .unwrap();
+        assert!(info.newer);
+        let setup = info.setup.expect("setup asset");
+        assert_eq!(setup.name, "DeepseekHarnessRust-99.0.0-Setup.exe");
+        assert_eq!(setup.size, 30);
+        assert_eq!(setup.download_url, "https://example.invalid/setup.exe");
+    }
+
+    #[test]
+    fn release_without_setup_asset_has_none() {
+        let info = parse_release(&json!({
+            "tag_name": "v0.0.1",
+            "assets": [
+                {"name": "deepseek-harness-rust.exe",
+                 "browser_download_url": "https://example.invalid/plain.exe"}
+            ]
+        }))
+        .unwrap();
+        assert!(!info.newer);
+        assert!(info.setup.is_none());
+    }
+
+    #[test]
+    fn setup_download_path_stays_in_temp_folder() {
+        let path = setup_download_path("DeepseekHarnessRust-1.0.0-Setup.exe");
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("DeepseekHarnessRust-1.0.0-Setup.exe")
+        );
+        // A name with directories cannot escape the update folder.
+        let evil = setup_download_path("../../evil-Setup.exe");
+        assert_eq!(
+            evil.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("deepseek-harness-rust-update")
+        );
+    }
+
+    #[test]
+    fn format_bytes_scales() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }
