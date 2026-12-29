@@ -845,6 +845,25 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
     } else {
         egui::Color32::from_rgb(165, 165, 175)
     };
+    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        // Segoe Fluent Icons codepoints (Microsoft glyph catalog).
+        let glyph = match icon {
+            RailIcon::Chat => "\u{E8F2}",     // ChatBubbles
+            RailIcon::Puzzle => "\u{EA86}",   // Puzzle
+            RailIcon::Folder => "\u{E8B7}",   // Folder
+            RailIcon::Terminal => "\u{E756}", // CommandPrompt
+            RailIcon::Monitor => "\u{E7F4}",  // TVMonitor
+            RailIcon::Gear => "\u{E713}",     // Settings
+        };
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::new(21.0, egui::FontFamily::Name("icons".into())),
+            color,
+        );
+        return response.on_hover_text(tip).clicked();
+    }
     let stroke = egui::Stroke::new(1.8, color);
     let c = rect.center();
     let r = egui::Rect::from_center_size(c, egui::vec2(22.0, 22.0));
@@ -959,6 +978,17 @@ fn polished_visuals() -> egui::Visuals {
     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 72);
     v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 110, 170);
     v
+}
+
+/// RichText in the Segoe icon font when available, else fallback text.
+fn icon_text(glyph: &str, fallback: &str) -> egui::RichText {
+    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        egui::RichText::new(glyph)
+            .family(egui::FontFamily::Name("icons".into()))
+            .size(16.0)
+    } else {
+        egui::RichText::new(fallback)
+    }
 }
 
 fn open_url(url: &str) {
@@ -1314,14 +1344,14 @@ impl App {
                                 });
 
                             ui.horizontal(|ui| {
-                                if ui.button("＋").on_hover_text("加入檔案").clicked() {
+                                if ui.button(icon_text("\u{E710}", "＋")).on_hover_text("加入檔案").clicked() {
                                     self.pick_files(ctx);
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if self.prompt_in_flight.is_some() {
-                                            if ui.button("■ 停止").clicked() {
+                                            if ui.button(icon_text("\u{E71A}", "■ 停止")).on_hover_text("停止").clicked() {
                                                 if let (Some(client), Some(sid)) =
                                                     (&self.client, &self.current_session)
                                                 {
@@ -1332,7 +1362,7 @@ impl App {
                                             let can_send = self.backend_ready
                                                 && self.current_session.is_some();
                                             if ui
-                                                .add_enabled(can_send, egui::Button::new("↑"))
+                                                .add_enabled(can_send, egui::Button::new(icon_text("\u{E724}", "↑")))
                                                 .on_hover_text("送出")
                                                 .clicked()
                                                 || (enter_send && can_send)
@@ -1722,8 +1752,42 @@ fn install_fonts(ctx: &egui::Context) {
             }
         }
     }
+    // Segoe Fluent Icons (Windows 11 system icon font). Officially used
+    // via WinUI/XAML FontIcon, but it is just a font file: memory-map it
+    // and render its PUA glyphs as text. Falls back to Segoe MDL2 Assets
+    // (Windows 10), then to hand-drawn vector icons.
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        for name in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+            let path = windir.join("Fonts").join(name);
+            if let Ok(file) = std::fs::File::open(&path) {
+                // SAFETY: system font file, read-only mapping.
+                if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                    fonts.font_data.insert(
+                        "segoe-icons".to_owned(),
+                        std::sync::Arc::new(egui::FontData::from_blob(
+                            std::sync::Arc::new(mmap),
+                            0,
+                        )),
+                    );
+                    fonts.families.insert(
+                        egui::FontFamily::Name("icons".into()),
+                        vec!["segoe-icons".to_owned()],
+                    );
+                    ICON_FONT_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
+
+static ICON_FONT_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> eframe::Result {
     // Plugin custom UI window mode: `<exe> --plugin-ui <url> <title> <full|small>`

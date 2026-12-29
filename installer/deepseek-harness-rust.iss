@@ -12,10 +12,10 @@
 ; harness instead of pretending a connection exists.
 ;
 ; Build:  ISCC.exe installer\deepseek-harness-rust.iss
-; Output: installer\Output\DeepseekHarnessRust-0.4.1-Setup.exe
+; Output: installer\Output\DeepseekHarnessRust-0.4.2-Setup.exe
 
 #define MyAppName "Deepseek Harness Rust"
-#define MyAppVersion "0.4.1"
+#define MyAppVersion "0.4.2"
 #define MyAppPublisher "syuankai"
 #define MyAppExeName "deepseek-harness-rust.exe"
 #define MyAppURL "https://github.com/syuankai/Deepseek-harness-with-rust"
