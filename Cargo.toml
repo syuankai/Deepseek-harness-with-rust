@@ -1,6 +1,6 @@
 [package]
 name = "deepseek-harness-rust"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "A tiny native DeepSeek Harness desktop frontend in Rust: egui UI talking ACP to the real dsh backend, no webview"
 license = "MIT"
@@ -38,3 +38,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Plugin custom UI windows load the official Web UI in WebView2.
+# Windows-only: the main app stays native and light; the webview lives
+# in a separate short-lived process window.
+[target.'cfg(windows)'.dependencies]
+wry = "0.58"
+tao = "0.38"

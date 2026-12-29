@@ -3,7 +3,7 @@
 //! The official desktop app is Electron around a web UI (~1.98 GB RAM with
 //! the interface open). This is a native egui frontend that talks ACP
 //! (Agent Client Protocol, JSON-RPC over stdio) to the *real* harness
-//! backend (`dsh --profile acp`) — same sessions, same models, same tools,
+//! backend (`dsh --profile rust`, base+web+acp bundles) — same sessions, same models, same tools,
 //! no webview. Every model list, model switch, prompt and permission
 //! answer is a real backend request; nothing is simulated.
 //!
@@ -20,7 +20,9 @@ mod acp;
 mod config;
 mod detect;
 mod files;
+mod plugin_ui;
 mod plugins;
+mod profile;
 mod terminal;
 
 use acp::{AcpClient, BackendEvent};
@@ -50,6 +52,7 @@ struct Message {
     reasoning: String,
     tool_call_id: Option<String>,
     tool_status: String,
+    tool_detail: String,
 }
 
 impl Message {
@@ -60,6 +63,7 @@ impl Message {
             reasoning: String::new(),
             tool_call_id: None,
             tool_status: String::new(),
+            tool_detail: String::new(),
         }
     }
 }
@@ -155,6 +159,7 @@ enum View {
     Plugins,
     Files,
     Terminal,
+    PluginUi,
     Settings,
 }
 
@@ -197,6 +202,10 @@ struct App {
     usage: Option<(u64, u64)>,
 
     backend_version: String,
+    web_url: Option<String>,
+    conversation_search: String,
+    focus_search: bool,
+    plugin_ui_page: plugin_ui::PluginUiPage,
     plugin_page: plugins::PluginPage,
     file_browser: Option<files::FileBrowser>,
     terminal: terminal::Terminal,
@@ -237,6 +246,10 @@ impl App {
             switching_model: false,
             usage: None,
             backend_version: String::new(),
+            web_url: None,
+            conversation_search: String::new(),
+            focus_search: false,
+            plugin_ui_page: plugin_ui::PluginUiPage::new(),
             plugin_page: plugins::PluginPage::new(),
             file_browser: None,
             terminal: terminal::Terminal::new(),
@@ -280,8 +293,16 @@ impl App {
             let _ = app_tx.send(AppEvent::ConfigLoaded(config));
             ctx.request_repaint();
             match found {
-                Some(path) => match AcpClient::spawn(&path, &workspace, backend_tx, ctx.clone())
-                {
+                Some(path) => {
+                    // Our rust profile: base+web+acp in one backend, so
+                    // plugins, settings and plugin UIs are one world.
+                    if let Err(e) = profile::ensure_profile() {
+                        let _ = app_tx.send(AppEvent::BackendSpawnFailed(e.clone()));
+                        let _ = backend_tx.send(BackendEvent::Log(e));
+                        return;
+                    }
+                    match AcpClient::spawn(&path, &workspace, backend_tx, ctx.clone())
+                    {
                     Ok(client) => {
                         // Real backend version, for plugin compatibility checks.
                         let version = run_backend_version(&path);
@@ -291,7 +312,8 @@ impl App {
                     Err(e) => {
                         let _ = app_tx.send(AppEvent::BackendSpawnFailed(e));
                     }
-                },
+                    }
+                }
                 None => {
                     let _ = app_tx.send(AppEvent::BackendSpawnFailed(
                         "找不到 DeepSeek Harness 後端（dsh）".to_owned(),
@@ -470,6 +492,9 @@ impl App {
                 self.prompt_in_flight = None;
                 self.status = format!("後端已結束（{status}），到設定頁重新連接");
             }
+            BackendEvent::WebUi(url) => {
+                self.web_url = Some(url);
+            }
             BackendEvent::Log(line) => {
                 self.log_lines.push(line);
                 if self.log_lines.len() > 200 {
@@ -507,6 +532,13 @@ impl App {
                     .as_str()
                     .unwrap_or("in_progress")
                     .to_owned();
+                if !update["rawInput"].is_null() {
+                    msg.tool_detail = format!(
+                        "輸入：{}",
+                        serde_json::to_string_pretty(&update["rawInput"])
+                            .unwrap_or_default()
+                    );
+                }
                 self.messages.push(msg);
                 self.assistant_turn = None;
             }
@@ -522,6 +554,17 @@ impl App {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
+                    let content = &update["content"];
+                    if !content.is_null() {
+                        let text = extract_content_text(content);
+                        if !text.trim().is_empty() {
+                            if !msg.tool_detail.is_empty() {
+                                msg.tool_detail.push_str("\n\n");
+                            }
+                            msg.tool_detail.push_str("輸出：\n");
+                            msg.tool_detail.push_str(text.trim());
+                        }
+                    }
                 }
             }
             "config_option_update" => {
@@ -738,6 +781,28 @@ fn run_backend_version(program: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// Pull plain text out of ACP tool-call content blocks.
+fn extract_content_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(extract_content_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        serde_json::Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(|t| t.as_str()) {
+                text.to_owned()
+            } else if let Some(inner) = map.get("content") {
+                extract_content_text(inner)
+            } else {
+                serde_json::to_string_pretty(content).unwrap_or_default()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 fn open_url(url: &str) {
     #[cfg(windows)]
     {
@@ -779,14 +844,15 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(title).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((used, size)) = self.usage {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "context {}k / {}k",
-                                used / 1000,
-                                size / 1000
-                            ))
-                            .small()
-                            .weak(),
+                        let frac = (used as f32 / size as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(90.0)
+                                .text(format!(
+                                    "{}k / {}k",
+                                    used / 1000,
+                                    size / 1000
+                                )),
                         );
                     }
                     let dot = if self.backend_ready {
@@ -816,6 +882,15 @@ impl eframe::App for App {
                         self.new_chat();
                     }
                     ui.add_space(6.0);
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut self.conversation_search)
+                            .hint_text("搜尋對話… (Ctrl+K)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.focus_search {
+                        search.request_focus();
+                        self.focus_search = false;
+                    }
                     ui.label(egui::RichText::new("對話").small().weak());
 
                     // Merge local index (with titles) + backend session/list.
@@ -839,9 +914,16 @@ impl eframe::App for App {
                         }
                     }
 
+                    let query = self.conversation_search.trim().to_lowercase();
+                    if !query.is_empty() {
+                        entries.retain(|(_, title, cwd)| {
+                            title.to_lowercase().contains(&query)
+                                || cwd.to_lowercase().contains(&query)
+                        });
+                    }
                     let mut switch: Option<(String, String)> = None;
                     egui::ScrollArea::vertical()
-                        .max_height(ui.available_height() - 90.0)
+                        .max_height((ui.available_height() - 150.0).max(60.0))
                         .show(ui, |ui| {
                             for (id, title, cwd) in &entries {
                                 let selected =
@@ -856,7 +938,15 @@ impl eframe::App for App {
                                 }
                             }
                             if entries.is_empty() {
-                                ui.label(egui::RichText::new("還沒有對話").small().weak());
+                                ui.label(
+                                    egui::RichText::new(if query.is_empty() {
+                                        "還沒有對話"
+                                    } else {
+                                        "沒有符合的對話"
+                                    })
+                                    .small()
+                                    .weak(),
+                                );
                             }
                         });
                     if let Some((id, cwd)) = switch {
@@ -869,6 +959,7 @@ impl eframe::App for App {
                         (View::Plugins, "🧩 插件"),
                         (View::Files, "📁 檔案"),
                         (View::Terminal, "⌨ 終端機"),
+                        (View::PluginUi, "🖥 插件界面"),
                         (View::Settings, "⚙ 設定"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
@@ -915,6 +1006,10 @@ impl eframe::App for App {
                 let cwd = PathBuf::from(self.workspace());
                 self.terminal.ensure_started(&cwd, &ctx);
                 self.terminal.ui(ui, &ctx);
+            }
+            View::PluginUi => {
+                let web_url = self.web_url.clone();
+                self.plugin_ui_page.ui(ui, &ctx, web_url.as_deref());
             }
         });
 
@@ -1143,11 +1238,31 @@ impl App {
                     "failed" => "✕",
                     _ => "…",
                 };
-                ui.label(
-                    egui::RichText::new(format!("🔧 {} {icon}", msg.text))
-                        .small()
-                        .weak(),
-                );
+                if msg.tool_detail.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("🔧 {} {icon}", msg.text))
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("🔧 {} {icon}", msg.text))
+                            .small()
+                            .weak(),
+                    )
+                    .id_salt(("tool", index))
+                    .show(ui, |ui| {
+                        let detail: String =
+                            msg.tool_detail.chars().take(4000).collect();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(detail).monospace().small(),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
+                }
             }
             MsgKind::Error => {
                 ui.label(
@@ -1246,6 +1361,19 @@ impl App {
             if !self.backend_version.is_empty() {
                 ui.label(format!("後端版本：dsh {}", self.backend_version));
             }
+            ui.label(format!(
+                "Profile：{}（{}）",
+                profile::PROFILE,
+                profile::profile_dir().display()
+            ));
+            match &self.web_url {
+                Some(url) => {
+                    ui.label(format!("官方 Web UI：{url}"));
+                }
+                None => {
+                    ui.label("官方 Web UI：尚未就緒");
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("手動指定 dsh 路徑");
                 ui.add(
@@ -1265,7 +1393,7 @@ impl App {
             });
             ui.label(
                 egui::RichText::new(
-                    "後端以 dsh --profile acp 啟動；模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
+                    "後端以 dsh --profile rust 啟動（base+web+acp 同一後端）；模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
                 )
                 .small()
                 .weak(),
@@ -1356,6 +1484,16 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
+    // Plugin custom UI window mode: `<exe> --plugin-ui <url> <title> <full|small>`
+    // Loads the official Web UI in a WebView2 window (official slot logic
+    // renders the plugin's interface); closing it releases that memory.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--plugin-ui") {
+        let url = args.get(2).cloned().unwrap_or_default();
+        let title = args.get(3).cloned().unwrap_or_else(|| "插件界面".to_owned());
+        let full = args.get(4).map(String::as_str) == Some("full");
+        std::process::exit(plugin_ui::run_window(&url, &title, full));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])

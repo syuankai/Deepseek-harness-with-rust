@@ -12,7 +12,7 @@
 - 對話走 `session/prompt`，工具呼叫、思考過程、context 用量都來自後端的 `session/update`
 - 工具許可走後端的 `session/request_permission`，在介面裡按允許/拒絕
 
-## v0.3.0 功能
+## v0.4.0 功能（累積中，尚未發布）
 
 - Codex 風介面：最左側漢堡選單開關側邊欄，切換對話 / 設定
 - 對話框左側 `＋` 加入檔案（圖片以 ACP image content 送出，其他檔案給後端 `resource_link`）
@@ -34,11 +34,16 @@
   （非 ConPTY，全螢幕互動程式不支援）
 - 沒有任何內建 agent 功能：對話、模型、工具、插件全走 DeepSeek Harness 後端，
   這個專案只改介面
+- 統一 `rust` profile（base+web+acp 同一後端行程）：插件、設定、模型同一個世界
+- 插件界面（漢堡選單，設定上方）：列出宣告 `dsh.client` 的插件，全螢幕或
+  小視窗以 WebView2 載入官方 Web UI，由官方 slot 邏輯渲染插件自定義界面；
+  關閉視窗即釋放，主程式保持原生輕量
+- 側邊欄對話搜尋
 
 ## 使用
 
 1. 先裝官方 [DeepSeek Harness](https://deepseek.com/en/harness)，並在裡面設定好模型 / API key
-2. 安裝本程式（`DeepseekHarnessRust-0.3.0-Setup.exe`），安裝程式會偵測後端位置
+2. 安裝本程式（`DeepseekHarnessRust-0.4.0-Setup.exe`），安裝程式會偵測後端位置
 3. 開啟後自動連接後端；模型清單就是你在官方 Harness 啟用的那些
 
 後端偵測順序：安裝程式記錄的路徑 → 設定頁手動指定 →

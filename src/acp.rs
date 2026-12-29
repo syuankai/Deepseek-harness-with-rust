@@ -1,6 +1,6 @@
 //! ACP (Agent Client Protocol) client for the real DeepSeek Harness backend.
 //!
-//! We spawn `dsh --profile acp` as a child process and speak newline-delimited
+//! We spawn `dsh --profile rust` (base+web+acp bundles) as a child process and speak newline-delimited
 //! JSON-RPC 2.0 over its stdio — the same automation surface the harness
 //! ships for programmatic clients. Nothing here is simulated: model lists,
 //! model switches, sessions, prompts, tool calls and permission requests all
@@ -54,6 +54,9 @@ pub enum BackendEvent {
     Disconnected(String),
     /// One line of backend stderr (for the settings log view).
     Log(String),
+    /// The official Web UI URL (with token) printed by the backend;
+    /// plugin custom interfaces load from here.
+    WebUi(String),
 }
 
 type Pending = Arc<Mutex<HashMap<i64, Box<dyn FnOnce(Result<Value, String>) + Send>>>>;
@@ -76,7 +79,7 @@ impl AcpClient {
     ) -> Result<Self, String> {
         let mut cmd = backend_command(program);
         cmd.arg("--profile")
-            .arg("acp")
+            .arg(crate::profile::PROFILE)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -130,10 +133,22 @@ impl AcpClient {
                         continue;
                     }
                     let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                        let _ = events.send(BackendEvent::Log(format!(
-                            "後端輸出非 JSON 行：{}",
-                            &line[..line.len().min(200)]
-                        )));
+                        // The web bundle announces its URL on stdout:
+                        // `dsh web: http://127.0.0.1:<port>/?token=...`
+                        if let Some(url) = line
+                            .strip_prefix("dsh web: ")
+                            .filter(|rest| rest.starts_with("http"))
+                        {
+                            let _ = events.send(BackendEvent::WebUi(
+                                url.trim().to_owned(),
+                            ));
+                        } else {
+                            let _ = events.send(BackendEvent::Log(format!(
+                                "後端輸出非 JSON 行：{}",
+                                &line[..line.len().min(200)]
+                            )));
+                        }
+                        ctx.request_repaint();
                         continue;
                     };
                     dispatch(msg, &pending, &events);
@@ -463,6 +478,7 @@ mod tests {
     #[ignore]
     fn real_backend_model_list_and_switch() {
         let bin = std::env::var("DSH_TEST_BIN").expect("DSH_TEST_BIN not set");
+        crate::profile::ensure_profile().expect("ensure rust profile");
         let cwd = std::env::temp_dir();
         let (tx, rx) = channel();
         let client = AcpClient::spawn(
@@ -478,6 +494,7 @@ mod tests {
         let mut model_value = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut stage = 0;
+        let mut web_url = String::new();
         while std::time::Instant::now() < deadline {
             let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) else {
                 continue;
@@ -490,6 +507,12 @@ mod tests {
                     client.new_session(&cwd.to_string_lossy(), tx.clone());
                 }
                 BackendEvent::SessionList(_) => {}
+                BackendEvent::WebUi(url) => {
+                    web_url = url;
+                    if stage == 3 {
+                        return; // model switch + Web UI both verified
+                    }
+                }
                 BackendEvent::SessionActive {
                     session_id: sid,
                     config_options,
@@ -519,7 +542,11 @@ mod tests {
                         .and_then(|a| a.iter().find(|o| o["id"] == "model"))
                         .expect("model option after switch");
                     assert_eq!(model["currentValue"].as_str().unwrap(), model_value);
-                    return; // success
+                    stage = 3;
+                    if web_url.starts_with("http://127.0.0.1:") {
+                        return; // success
+                    }
+                    // else keep waiting for the Web UI announcement
                 }
                 BackendEvent::Error { context, message } => {
                     panic!("backend error at {context}: {message}");

@@ -1,7 +1,7 @@
 //! Plugin market page, following the official DeepSeek Harness logic.
 //!
 //! Truth sources, nothing simulated:
-//! - Installed plugins: `$DSH_HOME/profiles/acp/package.json`
+//! - Installed plugins: `$DSH_HOME/profiles/rust/package.json`
 //!   (`dependencies` + `dsh.profile.bundles`).
 //! - Market catalog: the dsh-market index JSON
 //!   (`https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json`),
@@ -11,7 +11,7 @@
 //!   `semver.satisfies(..., { includePrerelease: true })`).
 //!   Plugins with no compatible version are not listed.
 //! - Install / remove: the real harness CLI
-//!   (`dsh plugin --profile acp add|remove ...`) on a background thread,
+//!   (`dsh plugin --profile rust add|remove ...`) on a background thread,
 //!   with its output streamed into the page log.
 
 use eframe::egui;
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 const CATALOG_URL: &str = "https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json";
-const PROFILE: &str = "acp";
+const PROFILE: &str = crate::profile::PROFILE;
 const MARKET_PACKAGE: &str = "dshmarket";
 const MAX_RENDERED: usize = 100;
 
@@ -101,7 +101,7 @@ impl MarketPlugin {
     }
 }
 
-/// Install spec handed to `dsh plugin --profile acp add <spec>`.
+/// Install spec handed to `dsh plugin --profile rust add <spec>`.
 fn install_spec(plugin: &MarketPlugin, version: &MarketVersion) -> Option<String> {
     match version.source_type.as_str() {
         "npm" => Some(format!("{}@{}", plugin.name, version.version)),
@@ -440,7 +440,7 @@ enum Event {
     CommandDone { label: String, success: bool },
 }
 
-/// Spawn `dsh plugin --profile acp <args...>`; stream output to the log.
+/// Spawn `dsh plugin --profile rust <args...>`; stream output to the log.
 fn run_plugin_command(
     backend: PathBuf,
     args: Vec<String>,
@@ -587,7 +587,7 @@ impl PluginPage {
         }
     }
 
-    /// First call: if `dshmarket` is not in the acp profile, install it via
+    /// First call: if `dshmarket` is not in the rust profile, install it via
     /// the harness CLI in the background. Later calls are no-ops. If the
     /// backend path is not known yet, retry on a later call.
     pub fn ensure_market_installed(
@@ -610,14 +610,14 @@ impl PluginPage {
             match read_installed() {
                 Ok(entries) if entries.iter().any(|e| e.name == MARKET_PACKAGE) => {
                     let _ = tx.send(Event::Log(
-                        "dshmarket 已安裝在 acp profile".to_owned(),
+                        "dshmarket 已安裝在 rust profile".to_owned(),
                     ));
                     let _ = tx.send(Event::Installed(Ok(entries)));
                     ctx.request_repaint();
                 }
                 Ok(_) => {
                     let _ = tx.send(Event::Log(
-                        "acp profile 尚未安裝 dshmarket，自動安裝中…".to_owned(),
+                        "rust profile 尚未安裝 dshmarket，自動安裝中…".to_owned(),
                     ));
                     ctx.request_repaint();
                     run_plugin_command(
@@ -890,7 +890,7 @@ impl PluginPage {
             );
         }
         if self.installed.is_empty() && !self.installed_loading {
-            ui.label("acp profile 目前沒有已安裝的插件。");
+            ui.label("rust profile 目前沒有已安裝的插件。");
         }
         let mut remove: Option<String> = None;
         egui::ScrollArea::vertical()
@@ -1146,7 +1146,7 @@ impl PluginPage {
                 }
                 if installed {
                     ui.label(
-                        egui::RichText::new("已安裝在 acp profile")
+                        egui::RichText::new("已安裝在 rust profile")
                             .color(egui::Color32::from_rgb(90, 200, 120)),
                     );
                 }
