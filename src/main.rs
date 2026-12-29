@@ -205,6 +205,7 @@ struct App {
     web_url: Option<String>,
     conversation_search: String,
     focus_search: bool,
+    effort_drag: Option<f32>,
     plugin_ui_page: plugin_ui::PluginUiPage,
     plugin_page: plugins::PluginPage,
     file_browser: Option<files::FileBrowser>,
@@ -249,6 +250,7 @@ impl App {
             web_url: None,
             conversation_search: String::new(),
             focus_search: false,
+            effort_drag: None,
             plugin_ui_page: plugin_ui::PluginUiPage::new(),
             plugin_page: plugins::PluginPage::new(),
             file_browser: None,
@@ -803,6 +805,162 @@ fn extract_content_text(content: &serde_json::Value) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RailIcon {
+    Chat,
+    Puzzle,
+    Folder,
+    Terminal,
+    Monitor,
+    Gear,
+}
+
+/// One activity-rail button: rounded tile, accent bar when selected,
+/// hand-drawn stroke icon (no emoji font dependence).
+fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> bool {
+    let size = egui::vec2(48.0, 48.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    if selected || response.hovered() {
+        painter.rect_filled(
+            rect,
+            12.0,
+            if selected {
+                egui::Color32::from_rgb(52, 52, 60)
+            } else {
+                egui::Color32::from_rgb(38, 38, 44)
+            },
+        );
+    }
+    if selected {
+        // Accent bar on the left edge, like the reference rail.
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x - 6.0, rect.center().y - 14.0),
+            egui::vec2(3.5, 28.0),
+        );
+        painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(80, 170, 255));
+    }
+    let color = if selected {
+        egui::Color32::from_rgb(240, 240, 245)
+    } else {
+        egui::Color32::from_rgb(165, 165, 175)
+    };
+    let stroke = egui::Stroke::new(1.8, color);
+    let c = rect.center();
+    let r = egui::Rect::from_center_size(c, egui::vec2(22.0, 22.0));
+    match icon {
+        RailIcon::Chat => {
+            painter.rect_stroke(r, 5.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(c.x - 5.0, r.max.y), egui::pos2(c.x - 5.0, r.max.y + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 5.0, r.max.y + 5.0), egui::pos2(c.x + 2.0, r.max.y)],
+                stroke,
+            );
+            for dx in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(egui::pos2(c.x + dx, c.y), 1.6, color);
+            }
+        }
+        RailIcon::Puzzle => {
+            // Puzzle-ish: rounded square with a knob on top.
+            painter.rect_stroke(
+                egui::Rect::from_center_size(
+                    egui::pos2(c.x, c.y + 2.0),
+                    egui::vec2(20.0, 18.0),
+                ),
+                4.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_stroke(egui::pos2(c.x, c.y - 8.0), 4.0, stroke);
+        }
+        RailIcon::Folder => {
+            let pts = vec![
+                egui::pos2(r.min.x, r.min.y + 4.0),
+                egui::pos2(c.x - 2.0, r.min.y + 4.0),
+                egui::pos2(c.x + 2.0, r.min.y + 8.0),
+                egui::pos2(r.max.x, r.min.y + 8.0),
+                egui::pos2(r.max.x, r.max.y),
+                egui::pos2(r.min.x, r.max.y),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        RailIcon::Terminal => {
+            painter.rect_stroke(r, 4.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x - 1.0, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 1.0, c.y), egui::pos2(c.x - 6.0, c.y + 4.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + 2.0, c.y + 5.0), egui::pos2(c.x + 7.0, c.y + 5.0)],
+                stroke,
+            );
+        }
+        RailIcon::Monitor => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(
+                    egui::pos2(c.x, c.y - 2.0),
+                    egui::vec2(24.0, 17.0),
+                ),
+                3.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + 6.5), egui::pos2(c.x, c.y + 11.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 6.0, c.y + 11.0), egui::pos2(c.x + 6.0, c.y + 11.0)],
+                stroke,
+            );
+        }
+        RailIcon::Gear => {
+            painter.circle_stroke(c, 5.0, stroke);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(a.cos(), a.sin());
+                painter.line_segment(
+                    [c + dir * 7.5, c + dir * 11.0],
+                    egui::Stroke::new(2.2, color),
+                );
+            }
+        }
+    }
+    response.on_hover_text(tip).clicked()
+}
+
+/// Dark theme tuned to sit next to the icon rail: deep panels,
+/// soft rounding, one blue accent.
+fn polished_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = egui::Color32::from_rgb(30, 30, 36);
+    v.window_fill = egui::Color32::from_rgb(34, 34, 42);
+    v.faint_bg_color = egui::Color32::from_rgb(40, 40, 48);
+    v.extreme_bg_color = egui::Color32::from_rgb(22, 22, 27);
+    v.selection.bg_fill = egui::Color32::from_rgb(46, 92, 150);
+    v.hyperlink_color = egui::Color32::from_rgb(110, 180, 255);
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(48, 48, 58);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 72);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(70, 110, 170);
+    v
+}
+
 fn open_url(url: &str) {
     #[cfg(windows)]
     {
@@ -828,14 +986,70 @@ impl eframe::App for App {
         }
         self.poll_events(&ctx);
 
-        // ---- top bar: hamburger at the far left, like Codex ----
+        // ---- icon rail (activity bar) ----
+        egui::Panel::left("rail")
+            .resizable(false)
+            .exact_size(60.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(24, 24, 28))
+                    .inner_margin(egui::Margin::symmetric(6, 10)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    for (view, icon, tip) in [
+                        (View::Chat, RailIcon::Chat, "對話"),
+                        (View::Plugins, RailIcon::Puzzle, "插件"),
+                        (View::Files, RailIcon::Folder, "檔案"),
+                        (View::Terminal, RailIcon::Terminal, "終端機"),
+                        (View::PluginUi, RailIcon::Monitor, "插件界面"),
+                    ] {
+                        if rail_button(ui, icon, self.view == view, tip) {
+                            if view == View::Chat && self.view == View::Chat {
+                                // Clicking chat again toggles the list panel.
+                                self.sidebar_open = !self.sidebar_open;
+                                self.config.sidebar_open = self.sidebar_open;
+                                self.config.save();
+                            } else {
+                                self.view = view;
+                                if view == View::Chat {
+                                    self.sidebar_open = true;
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                // Settings + backend status pinned to the bottom.
+                let bottom = ui.available_height() - 96.0;
+                if bottom > 0.0 {
+                    ui.add_space(bottom);
+                }
+                ui.vertical_centered(|ui| {
+                    if rail_button(
+                        ui,
+                        RailIcon::Gear,
+                        self.view == View::Settings,
+                        "設定",
+                    ) {
+                        self.view = View::Settings;
+                    }
+                    ui.add_space(10.0);
+                    let dot = if self.backend_ready {
+                        egui::Color32::from_rgb(90, 200, 120)
+                    } else if self.backend_missing {
+                        egui::Color32::from_rgb(230, 90, 90)
+                    } else {
+                        egui::Color32::from_rgb(230, 190, 90)
+                    };
+                    ui.label(egui::RichText::new("●").color(dot))
+                        .on_hover_text(&self.status);
+                });
+            });
+
+        // ---- top bar ----
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("☰").on_hover_text("切換側邊欄").clicked() {
-                    self.sidebar_open = !self.sidebar_open;
-                    self.config.sidebar_open = self.sidebar_open;
-                    self.config.save();
-                }
                 let title = self
                     .current_session
                     .as_ref()
@@ -855,21 +1069,13 @@ impl eframe::App for App {
                                 )),
                         );
                     }
-                    let dot = if self.backend_ready {
-                        egui::Color32::from_rgb(90, 200, 120)
-                    } else if self.backend_missing {
-                        egui::Color32::from_rgb(230, 90, 90)
-                    } else {
-                        egui::Color32::from_rgb(230, 190, 90)
-                    };
-                    ui.label(egui::RichText::new("●").color(dot).small());
                     ui.label(egui::RichText::new(&self.status).small().weak());
                 });
             });
         });
 
-        // ---- left sidebar: conversations / settings ----
-        if self.sidebar_open {
+        // ---- conversation list panel (chat view) ----
+        if self.sidebar_open && self.view == View::Chat {
             egui::Panel::left("sidebar")
                 .resizable(false)
                 .default_size(260.0)
@@ -923,7 +1129,7 @@ impl eframe::App for App {
                     }
                     let mut switch: Option<(String, String)> = None;
                     egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 150.0).max(60.0))
+                        .max_height((ui.available_height() - 60.0).max(60.0))
                         .show(ui, |ui| {
                             for (id, title, cwd) in &entries {
                                 let selected =
@@ -954,18 +1160,6 @@ impl eframe::App for App {
                     }
 
                     ui.separator();
-                    for (view, label) in [
-                        (View::Chat, "💬 對話"),
-                        (View::Plugins, "🧩 插件"),
-                        (View::Files, "📁 檔案"),
-                        (View::Terminal, "⌨ 終端機"),
-                        (View::PluginUi, "🖥 插件界面"),
-                        (View::Settings, "⚙ 設定"),
-                    ] {
-                        if ui.selectable_label(self.view == view, label).clicked() {
-                            self.view = view;
-                        }
-                    }
                     ui.label(
                         egui::RichText::new(match &self.backend_path {
                             Some(p) => format!("後端：{}", p.display()),
@@ -1167,15 +1361,43 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         if self.messages.is_empty() {
-                            ui.add_space(80.0);
+                            ui.add_space(90.0);
                             ui.vertical_centered(|ui| {
-                                ui.heading("有什麼可以幫忙的？");
+                                ui.label(
+                                    egui::RichText::new("有什麼可以幫忙的？")
+                                        .size(28.0)
+                                        .strong(),
+                                );
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "訊息會送到本機的 DeepSeek Harness 後端執行。",
                                     )
                                     .weak(),
                                 );
+                                ui.add_space(22.0);
+                                let mut suggestion: Option<&str> = None;
+                                ui.horizontal(|ui| {
+                                    for text in [
+                                        "解釋這個專案的結構",
+                                        "幫我找最近改過的檔案",
+                                        "寫一個小工具",
+                                        "檢查有什麼可以優化的",
+                                    ] {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(text)
+                                                    .corner_radius(16.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            suggestion = Some(text);
+                                        }
+                                    }
+                                });
+                                if let Some(text) = suggestion {
+                                    self.input = text.to_owned();
+                                }
                             });
                         }
                         let start = self
@@ -1318,22 +1540,42 @@ impl App {
             }
         }
 
-        if !options.efforts.is_empty() {
-            let mut pick_effort: Option<String> = None;
-            ui.menu_button(format!("{} ▾", options.current_effort_name), |ui| {
-                ui.label(egui::RichText::new("思考強度").small().weak());
-                for choice in &options.efforts {
-                    let selected = choice.value == options.current_effort_value;
-                    if ui.selectable_label(selected, &choice.name).clicked() {
-                        pick_effort = Some(choice.value.clone());
-                        ui.close();
-                    }
-                }
-            });
-            if let Some(value) = pick_effort {
+        if options.efforts.len() > 1 {
+            // Codex-style reasoning effort slider: drag across the
+            // backend's effort levels; releasing sends the real switch.
+            let current_idx = options
+                .efforts
+                .iter()
+                .position(|c| c.value == options.current_effort_value)
+                .unwrap_or(0);
+            let mut idx = self.effort_drag.unwrap_or(current_idx as f32);
+            ui.label(egui::RichText::new("思考").small().weak());
+            ui.spacing_mut().slider_width = 130.0;
+            let slider = ui.add(
+                egui::Slider::new(&mut idx, 0.0..=(options.efforts.len() - 1) as f32)
+                    .step_by(1.0)
+                    .show_value(false),
+            );
+            let shown = options.efforts
+                [(idx.round() as usize).min(options.efforts.len() - 1)]
+                .name
+                .clone();
+            ui.label(egui::RichText::new(shown).small().strong());
+            if slider.dragged() || slider.changed() && !slider.drag_stopped() {
+                self.effort_drag = Some(idx);
+            }
+            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                self.effort_drag = None;
+                let value = options.efforts
+                    [(idx.round() as usize).min(options.efforts.len() - 1)]
+                    .value
+                    .clone();
                 if value != options.current_effort_value {
-                    if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
+                    if let (Some(client), Some(sid)) =
+                        (&self.client, &self.current_session)
+                    {
                         self.switching_model = true;
+                        self.status = "向後端切換思考強度…".to_owned();
                         client.set_config_option(
                             sid,
                             "reasoning_effort",
@@ -1511,7 +1753,11 @@ fn main() -> eframe::Result {
         "DeepSeek Harness",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            cc.egui_ctx.set_visuals(polished_visuals());
+            cc.egui_ctx.global_style_mut(|style| {
+                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+                style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            });
             install_fonts(&cc.egui_ctx);
             Ok(Box::new(App::new()))
         }),
