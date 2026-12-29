@@ -190,8 +190,7 @@ begin
     else
       WizardForm.FinishedLabel.Caption :=
         WizardForm.FinishedLabel.Caption + #13#10#13#10 +
-        '尚未偵測到 DeepSeek Harness 後端（dsh），程式目前無法連接後端。' +
-        #13#10 +
+        '尚未偵測到 DeepSeek Harness 後端（dsh），程式目前無法連接後端。' + #13#10 +
         '請先安裝官方 DeepSeek Harness：{#HarnessDownloadURL}' + #13#10 +
         '安裝完成後重新執行本安裝程式，或在程式設定裡手動指定 dsh 路徑。';
   end;
