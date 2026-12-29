@@ -1,6 +1,6 @@
 [package]
 name = "deepseek-harness-rust"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "A tiny native DeepSeek Harness desktop frontend in Rust: egui UI talking ACP to the real dsh backend, no webview"
 license = "MIT"
@@ -12,6 +12,9 @@ license = "MIT"
 #   on demand; Microsoft JhengHei is loaded first (also memory-mapped)
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
+    # Optional WGPU renderer (Vulkan/DX12), selectable in settings;
+    # Glow stays the default because it is much lighter.
+    "wgpu",
     "default_fonts",
     "clipboard",
     "system_fonts",

@@ -151,6 +151,27 @@ enum AppEvent {
     BackendSpawnFailed(String),
     FilesPicked(Vec<PathBuf>),
     WorkspacePicked(PathBuf),
+    UpdateChecked(Result<UpdateInfo, String>),
+}
+
+struct UpdateInfo {
+    tag: String,
+    url: String,
+    newer: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum SettingsTab {
+    General,
+    Interface,
+    Backend,
+    About,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    Done(Result<UpdateInfo, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -160,7 +181,6 @@ enum View {
     Files,
     Terminal,
     PluginUi,
-    Settings,
 }
 
 struct PermissionPrompt {
@@ -213,16 +233,25 @@ struct App {
     permission: Option<PermissionPrompt>,
     log_lines: Vec<String>,
     settings_status: String,
+    // settings modal
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    update_state: UpdateState,
+    /// Renderer this process actually started with (config may differ
+    /// after the user changes it; that takes effect on restart).
+    startup_renderer: String,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(config: Config) -> Self {
         let (app_tx, app_events) = channel();
         let (backend_tx, backend_events) = channel();
         Self {
             started_loading: false,
             status: "載入中…".to_owned(),
-            config: Config::default(),
+            sidebar_open: config.sidebar_open,
+            startup_renderer: config.renderer.clone(),
+            config,
             backend_path: None,
             backend_missing: false,
             client: None,
@@ -233,7 +262,6 @@ impl App {
             backend_events,
             backend_tx,
             view: View::Chat,
-            sidebar_open: true,
             messages: Vec::new(),
             input: String::new(),
             attachments: Vec::new(),
@@ -258,6 +286,9 @@ impl App {
             permission: None,
             log_lines: Vec::new(),
             settings_status: String::new(),
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            update_state: UpdateState::Idle,
         }
     }
 
@@ -373,6 +404,9 @@ impl App {
                         );
                         self.attachments.push(Attachment { path, name, is_image });
                     }
+                }
+                AppEvent::UpdateChecked(result) => {
+                    self.update_state = UpdateState::Done(result);
                 }
                 AppEvent::WorkspacePicked(path) => {
                     if let Some(browser) = &mut self.file_browser {
@@ -826,9 +860,9 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
             rect,
             12.0,
             if selected {
-                egui::Color32::from_rgb(52, 52, 60)
+                row_selected(ui.visuals().dark_mode)
             } else {
-                egui::Color32::from_rgb(38, 38, 44)
+                row_hover(ui.visuals().dark_mode)
             },
         );
     }
@@ -841,9 +875,9 @@ fn rail_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, tip: &str) -> 
         painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(80, 170, 255));
     }
     let color = if selected {
-        egui::Color32::from_rgb(240, 240, 245)
+        text_primary(ui.visuals().dark_mode)
     } else {
-        egui::Color32::from_rgb(165, 165, 175)
+        text_secondary(ui.visuals().dark_mode)
     };
     if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
         // Segoe Fluent Icons codepoints (Microsoft glyph catalog).
@@ -988,9 +1022,95 @@ fn polished_visuals() -> egui::Visuals {
 }
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 194, 255);
-const SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(23, 23, 23);
-const ROW_SELECTED: egui::Color32 = egui::Color32::from_rgb(51, 51, 51);
-const ROW_HOVER: egui::Color32 = egui::Color32::from_rgb(41, 41, 41);
+
+fn sidebar_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(23, 23, 23)
+    } else {
+        egui::Color32::from_rgb(238, 238, 238)
+    }
+}
+
+fn row_selected(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(51, 51, 51)
+    } else {
+        egui::Color32::from_rgb(216, 216, 216)
+    }
+}
+
+fn row_hover(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(41, 41, 41)
+    } else {
+        egui::Color32::from_rgb(226, 226, 226)
+    }
+}
+
+fn text_primary(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(245, 245, 245)
+    } else {
+        egui::Color32::from_rgb(28, 28, 28)
+    }
+}
+
+fn text_secondary(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(190, 190, 190)
+    } else {
+        egui::Color32::from_rgb(90, 90, 90)
+    }
+}
+
+/// Fluent light theme: layered near-white surfaces, same accent/rounding.
+fn light_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::light();
+    v.panel_fill = egui::Color32::from_rgb(243, 243, 243);
+    v.window_fill = egui::Color32::from_rgb(250, 250, 250);
+    v.faint_bg_color = egui::Color32::from_rgb(235, 235, 235);
+    v.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
+    v.selection.bg_fill = egui::Color32::from_rgb(178, 218, 248);
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 95, 184));
+    v.hyperlink_color = egui::Color32::from_rgb(0, 95, 184);
+    let hairline = egui::Stroke::new(1.0, egui::Color32::from_rgb(208, 208, 208));
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.bg_stroke = hairline;
+    }
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(232, 232, 232);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 220, 220);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(190, 220, 245);
+    v.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(28, 28, 28));
+    v
+}
+
+/// Resolve the config theme choice ("dark" / "light" / "system").
+fn visuals_for(theme: &str, ctx: &egui::Context) -> egui::Visuals {
+    match theme {
+        "light" => light_visuals(),
+        "system" if ctx.system_theme() == Some(egui::Theme::Light) => {
+            light_visuals()
+        }
+        _ => polished_visuals(),
+    }
+}
+
+/// Whether transition animations are enabled (config.animations),
+/// mirrored here for free functions like nav_row.
+static ANIMATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+fn animations_on() -> bool {
+    ANIMATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Small rounded badge like the official HARNESS / 預覽版 tags.
 fn badge(ui: &mut egui::Ui, text: &str) {
@@ -1020,20 +1140,27 @@ fn nav_row(
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
-    let hover_t = ui.ctx().animate_bool_responsive(
-        egui::Id::unique(("nav_hover", label)),
-        response.hovered() && !selected,
-    );
+    let dark = ui.visuals().dark_mode;
+    let hover_t = if animations_on() {
+        ui.ctx().animate_bool_responsive(
+            egui::Id::unique(("nav_hover", label)),
+            response.hovered() && !selected,
+        )
+    } else if response.hovered() && !selected {
+        1.0
+    } else {
+        0.0
+    };
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 8.0, ROW_SELECTED);
+        painter.rect_filled(rect, 8.0, row_selected(dark));
         let bar = egui::Rect::from_min_size(
             egui::pos2(rect.min.x + 2.0, rect.center().y - 11.0),
             egui::vec2(3.5, 22.0),
         );
         painter.rect_filled(bar, 2.0, ACCENT);
     } else if hover_t > 0.01 {
-        let c = ROW_HOVER;
+        let c = row_hover(dark);
         painter.rect_filled(
             rect,
             8.0,
@@ -1046,9 +1173,9 @@ fn nav_row(
         );
     }
     let color = if selected {
-        egui::Color32::from_rgb(245, 245, 245)
+        text_primary(dark)
     } else {
-        egui::Color32::from_rgb(205, 205, 205)
+        text_secondary(dark)
     };
     if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
         painter.text(
@@ -1131,22 +1258,35 @@ impl eframe::App for App {
             self.new_chat();
         }
         if ctrl_comma {
-            self.view = View::Settings;
+            self.settings_open = true;
+        }
+        // Follow the OS theme live when the user picked "system".
+        if self.config.theme == "system" {
+            let want_dark = ctx.system_theme() != Some(egui::Theme::Light);
+            if ctx.global_style().visuals.dark_mode != want_dark {
+                ctx.set_visuals(visuals_for(&self.config.theme, &ctx));
+            }
         }
 
         // ---- unified sidebar: wide official-style panel that
         // collapses to the 60px icon rail, animated (Fluent motion) ----
-        let expand_t = ctx.animate_bool_responsive(
-            egui::Id::unique("sidebar_expand"),
-            self.sidebar_open,
-        );
+        let expand_t = if self.config.animations {
+            ctx.animate_bool_responsive(
+                egui::Id::unique("sidebar_expand"),
+                self.sidebar_open,
+            )
+        } else if self.sidebar_open {
+            1.0
+        } else {
+            0.0
+        };
         let sidebar_width = egui::lerp(60.0..=284.0, expand_t);
         egui::Panel::left("sidebar")
             .resizable(false)
             .exact_size(sidebar_width)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDEBAR_BG)
+                    .fill(sidebar_bg(ctx.global_style().visuals.dark_mode))
                     .inner_margin(egui::Margin::symmetric(
                         egui::lerp(6.0..=10.0, expand_t) as i8,
                         12,
@@ -1189,7 +1329,6 @@ impl eframe::App for App {
 
         // ---- main area ----
         egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::Settings => self.settings_ui(ui, &ctx),
             View::Chat => self.chat_ui(ui, &ctx),
             View::Plugins => {
                 let backend = self.backend_path.clone();
@@ -1222,6 +1361,11 @@ impl eframe::App for App {
                 self.plugin_ui_page.ui(ui, &ctx, web_url.as_deref());
             }
         });
+
+        // ---- settings modal (in-app popup, official style) ----
+        if self.settings_open {
+            self.settings_modal(&ctx);
+        }
 
         // ---- permission modal (real backend request) ----
         if let Some(prompt) = &self.permission {
@@ -1313,8 +1457,8 @@ impl App {
             ui.add_space(bottom);
         }
         ui.vertical_centered(|ui| {
-            if rail_button(ui, RailIcon::Gear, self.view == View::Settings, "設定") {
-                self.view = View::Settings;
+            if rail_button(ui, RailIcon::Gear, self.settings_open, "設定") {
+                self.settings_open = true;
             }
             ui.add_space(10.0);
             ui.label(egui::RichText::new("●").color(self.backend_dot()))
@@ -1337,7 +1481,7 @@ impl App {
                 egui::RichText::new("deepseek")
                     .size(19.0)
                     .strong()
-                    .color(egui::Color32::WHITE),
+                    .color(text_primary(ui.visuals().dark_mode)),
             );
             badge(ui, "HARNESS");
         });
@@ -1351,7 +1495,7 @@ impl App {
                     egui::RichText::new("＋  新對話").size(15.0),
                 )
                 .corner_radius(10.0)
-                .fill(egui::Color32::from_rgb(58, 58, 58)),
+                .fill(if ui.visuals().dark_mode { egui::Color32::from_rgb(58, 58, 58) } else { egui::Color32::from_rgb(222, 222, 222) }),
             )
             .clicked()
         {
@@ -1367,13 +1511,16 @@ impl App {
             (View::Files, "\u{E8B7}", "檔", "檔案"),
             (View::Terminal, "\u{E756}", "終", "終端機"),
             (View::PluginUi, "\u{E7F4}", "界", "插件界面"),
-            (View::Settings, "\u{E713}", "設", "設定"),
         ] {
             if nav_row(ui, glyph, fallback, label, self.view == view) {
                 self.view = view;
             }
             ui.add_space(2.0);
         }
+        if nav_row(ui, "\u{E713}", "設", "設定", self.settings_open) {
+            self.settings_open = true;
+        }
+        ui.add_space(2.0);
 
         ui.add_space(18.0);
         ui.label(
@@ -1450,9 +1597,9 @@ impl App {
                     );
                     let painter = ui.painter();
                     if selected {
-                        painter.rect_filled(rect, 8.0, ROW_SELECTED);
+                        painter.rect_filled(rect, 8.0, row_selected(ui.visuals().dark_mode));
                     } else if response.hovered() {
-                        painter.rect_filled(rect, 8.0, ROW_HOVER);
+                        painter.rect_filled(rect, 8.0, row_hover(ui.visuals().dark_mode));
                     }
                     painter.text(
                         egui::pos2(rect.min.x + 16.0, rect.center().y),
@@ -1460,9 +1607,9 @@ impl App {
                         &label,
                         egui::FontId::proportional(14.0),
                         if selected {
-                            egui::Color32::WHITE
+                            text_primary(ui.visuals().dark_mode)
                         } else {
-                            egui::Color32::from_rgb(200, 200, 200)
+                            text_secondary(ui.visuals().dark_mode)
                         },
                     );
                     if response.on_hover_text(cwd).clicked() {
@@ -1556,7 +1703,7 @@ impl App {
                             egui::Button::new(icon_text("\u{E710}", "＋"))
                                 .corner_radius(17.0)
                                 .min_size(egui::vec2(34.0, 34.0))
-                                .fill(egui::Color32::from_rgb(58, 58, 58)),
+                                .fill(if ui.visuals().dark_mode { egui::Color32::from_rgb(58, 58, 58) } else { egui::Color32::from_rgb(222, 222, 222) }),
                         )
                         .on_hover_text("加入檔案")
                         .clicked()
@@ -1630,7 +1777,7 @@ impl App {
                 }
                 ui.label(
                     egui::RichText::new(
-                        "裝好後重開本程式，或到設定頁手動指定 dsh 路徑。",
+                        "裝好後重開本程式，或到設定裡手動指定 dsh 路徑。",
                     )
                     .small()
                     .weak(),
@@ -1655,7 +1802,7 @@ impl App {
                                 egui::RichText::new("探索未至之境")
                                     .size(32.0)
                                     .strong()
-                                    .color(egui::Color32::WHITE),
+                                    .color(text_primary(ui.visuals().dark_mode)),
                             );
                             badge(ui, "預覽版");
                         });
@@ -1674,7 +1821,7 @@ impl App {
                         if !model.is_empty() {
                             ui.label(
                                 egui::RichText::new(model)
-                                    .color(egui::Color32::from_rgb(180, 180, 180)),
+                                    .color(text_secondary(ui.visuals().dark_mode)),
                             );
                         }
                     });
@@ -1920,42 +2067,347 @@ impl App {
         }
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.set_max_width(760.0);
-            ui.heading("設定");
-            ui.add_space(8.0);
-
-            ui.label(egui::RichText::new("後端").strong());
-            ui.label(match &self.backend_path {
-                Some(p) => format!("偵測到：{}", p.display()),
-                None => "未偵測到 DeepSeek Harness 後端".to_owned(),
-            });
-            ui.label(format!("狀態：{}", self.status));
-            if !self.backend_version.is_empty() {
-                ui.label(format!("後端版本：dsh {}", self.backend_version));
-            }
-            ui.label(format!(
-                "Profile：{}（{}）",
-                profile::PROFILE,
-                profile::profile_dir().display()
-            ));
-            match &self.web_url {
-                Some(url) => {
-                    ui.label(format!("官方 Web UI：{url}"));
-                }
-                None => {
-                    ui.label("官方 Web UI：尚未就緒");
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.label("手動指定 dsh 路徑");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.config.backend_override)
-                        .hint_text("留空 = 自動偵測")
-                        .desired_width(420.0),
+    /// Settings as an in-app modal popup (official style): dimmed
+    /// backdrop, centered rounded card, category nav on the left,
+    /// card-style setting rows on the right. Not a separate window.
+    fn settings_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_open = false;
+            return;
+        }
+        let screen = ctx.content_rect();
+        // Dimmed backdrop; clicking it closes the modal.
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("settings_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150),
                 );
+                if response.clicked() {
+                    close = true;
+                }
             });
+        let size = egui::vec2(
+            880.0_f32.min(screen.width() - 32.0),
+            620.0_f32.min(screen.height() - 32.0),
+        );
+        let dark = ctx.global_style().visuals.dark_mode;
+        egui::Window::new("設定")
+            .title_bar(false)
+            .resizable(false)
+            .movable(false)
+            .collapsible(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size(size)
+            .frame(
+                egui::Frame::new()
+                    .fill(if dark {
+                        egui::Color32::from_rgb(36, 36, 36)
+                    } else {
+                        egui::Color32::from_rgb(250, 250, 250)
+                    })
+                    .corner_radius(16.0)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if dark {
+                            egui::Color32::from_rgb(64, 64, 64)
+                        } else {
+                            egui::Color32::from_rgb(205, 205, 205)
+                        },
+                    ))
+                    .inner_margin(0.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(size.x);
+                ui.set_height(size.y);
+                ui.horizontal_top(|ui| {
+                    // ---- left category nav ----
+                    egui::Frame::new()
+                        .fill(sidebar_bg(dark))
+                        .corner_radius(egui::CornerRadius {
+                            nw: 16,
+                            sw: 16,
+                            ne: 0,
+                            se: 0,
+                        })
+                        .inner_margin(egui::Margin::symmetric(14, 18))
+                        .show(ui, |ui| {
+                            ui.set_width(176.0);
+                            ui.set_height(size.y - 36.0);
+                            ui.label(
+                                egui::RichText::new("設定")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(text_primary(dark)),
+                            );
+                            ui.add_space(18.0);
+                            for (tab, glyph, fallback, label) in [
+                                (SettingsTab::General, "\u{E713}", "一", "一般"),
+                                (SettingsTab::Interface, "\u{E771}", "介", "介面"),
+                                (SettingsTab::Backend, "\u{E839}", "後", "後端"),
+                                (SettingsTab::About, "\u{E897}", "關", "關於"),
+                            ] {
+                                if nav_row(
+                                    ui,
+                                    glyph,
+                                    fallback,
+                                    label,
+                                    self.settings_tab == tab,
+                                ) {
+                                    self.settings_tab = tab;
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                    // ---- right content ----
+                    ui.vertical(|ui| {
+                        ui.set_width(size.x - 204.0);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(22, 18))
+                            .show(ui, |ui| {
+                                ui.set_height(size.y - 36.0);
+                                ui.horizontal(|ui| {
+                                    let title = match self.settings_tab {
+                                        SettingsTab::General => "一般",
+                                        SettingsTab::Interface => "介面",
+                                        SettingsTab::Backend => "後端",
+                                        SettingsTab::About => "關於",
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .size(20.0)
+                                            .strong()
+                                            .color(text_primary(dark)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center,
+                                        ),
+                                        |ui| {
+                                            if ui
+                                                .button(icon_text("\u{E711}", "✕"))
+                                                .on_hover_text("關閉")
+                                                .clicked()
+                                            {
+                                                close = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(14.0);
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| match self.settings_tab {
+                                        SettingsTab::General => {
+                                            self.settings_general(ui, ctx)
+                                        }
+                                        SettingsTab::Interface => {
+                                            self.settings_interface(ui, ctx)
+                                        }
+                                        SettingsTab::Backend => {
+                                            self.settings_backend(ui, ctx)
+                                        }
+                                        SettingsTab::About => {
+                                            self.settings_about(ui, ctx)
+                                        }
+                                    });
+                            });
+                    });
+                });
+            });
+        if close {
+            self.settings_open = false;
+        }
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        settings_card(ui, |ui| {
+            setting_row(ui, "字體", "介面文字字體（圖示字型不受影響）", |ui| {
+                let current = if self.config.font_family == "system" {
+                    "系統預設"
+                } else {
+                    "微軟正黑體"
+                };
+                egui::ComboBox::from_id_salt("font_family")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in
+                            [("msjh", "微軟正黑體"), ("system", "系統預設")]
+                        {
+                            if ui
+                                .selectable_label(
+                                    self.config.font_family == value,
+                                    label,
+                                )
+                                .clicked()
+                                && self.config.font_family != value
+                            {
+                                self.config.font_family = value.to_owned();
+                                self.config.save();
+                                install_fonts(ctx, value != "system");
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            setting_row(ui, "字體大小", "介面基本字級，即時套用", |ui| {
+                let mut size = self.config.font_size;
+                let response = ui.add(
+                    egui::Slider::new(&mut size, 12.0..=20.0)
+                        .step_by(1.0)
+                        .suffix(" px"),
+                );
+                if response.changed() {
+                    self.config.font_size = size;
+                    self.config.save();
+                    apply_font_size(ctx, size);
+                }
+            });
+        });
+    }
+
+    fn settings_interface(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(egui::RichText::new("外觀").strong());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            for (value, glyph, fallback, label) in [
+                ("light", "\u{E706}", "☀", "淺色"),
+                ("dark", "\u{E708}", "☾", "深色"),
+                ("system", "\u{E7F4}", "系", "跟隨系統"),
+            ] {
+                if theme_card(
+                    ui,
+                    glyph,
+                    fallback,
+                    label,
+                    self.config.theme == value,
+                ) && self.config.theme != value
+                {
+                    self.config.theme = value.to_owned();
+                    self.config.save();
+                    ctx.set_visuals(visuals_for(value, ctx));
+                }
+                ui.add_space(10.0);
+            }
+        });
+        ui.add_space(18.0);
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                "預設渲染方式",
+                "Glow（OpenGL）較輕量；WGPU 走 Vulkan/DX12。變更後重啟生效",
+                |ui| {
+                    let current = if self.config.renderer == "wgpu" {
+                        "WGPU（Vulkan/DX12）"
+                    } else {
+                        "Glow（OpenGL）"
+                    };
+                    egui::ComboBox::from_id_salt("renderer")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (value, label) in [
+                                ("glow", "Glow（OpenGL）"),
+                                ("wgpu", "WGPU（Vulkan/DX12）"),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        self.config.renderer == value,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.renderer = value.to_owned();
+                                    self.config.save();
+                                }
+                            }
+                        });
+                },
+            );
+            if self.config.renderer != self.startup_renderer {
+                ui.label(
+                    egui::RichText::new("渲染方式已變更，重啟程式後生效。")
+                        .small()
+                        .color(ACCENT),
+                );
+            }
+            ui.separator();
+            setting_row(ui, "過渡動畫", "側邊欄展開/收合等介面過渡", |ui| {
+                if ui
+                    .checkbox(&mut self.config.animations, "啟用")
+                    .changed()
+                {
+                    self.config.save();
+                    ANIMATIONS.store(
+                        self.config.animations,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            });
+        });
+    }
+
+    fn settings_backend(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        settings_card(ui, |ui| {
+            setting_row(ui, "後端", "與 DeepSeek Harness（dsh）的連接", |ui| {
+                ui.label(match &self.backend_path {
+                    Some(p) => p.display().to_string(),
+                    None => "未偵測到".to_owned(),
+                });
+            });
+            ui.separator();
+            setting_row(ui, "狀態", "", |ui| {
+                ui.label(&self.status);
+            });
+            if !self.backend_version.is_empty() {
+                ui.separator();
+                setting_row(ui, "後端版本", "", |ui| {
+                    ui.label(format!("dsh {}", self.backend_version));
+                });
+            }
+            ui.separator();
+            setting_row(ui, "Profile", "base+web+acp 同一後端", |ui| {
+                ui.label(format!(
+                    "{}（{}）",
+                    profile::PROFILE,
+                    profile::profile_dir().display()
+                ));
+            });
+            ui.separator();
+            setting_row(ui, "官方 Web UI", "插件自訂界面由此載入", |ui| {
+                match &self.web_url {
+                    Some(url) => {
+                        if ui.link(url).clicked() {
+                            open_url(url);
+                        }
+                    }
+                    None => {
+                        ui.label("尚未就緒");
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+        settings_card(ui, |ui| {
+            ui.label(egui::RichText::new("手動指定 dsh 路徑").strong());
+            ui.label(
+                egui::RichText::new("留空 = 自動偵測")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.backend_override)
+                    .hint_text("例如 C:\\…\\dsh.cmd")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("儲存並重新連接").clicked() {
                     self.config.save();
@@ -1965,22 +2417,30 @@ impl App {
                     open_url(INSTALL_URL);
                 }
             });
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
-                    "後端以 dsh --profile rust 啟動（base+web+acp 同一後端）；模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
+                    "模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
                 )
                 .small()
                 .weak(),
             );
-
-            ui.add_space(16.0);
+        });
+        ui.add_space(14.0);
+        settings_card(ui, |ui| {
             ui.label(egui::RichText::new("工作區").strong());
+            ui.label(
+                egui::RichText::new("新對話的起始資料夾，留空 = 使用者家目錄")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.workspace)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.config.workspace)
-                        .hint_text("留空 = 使用者家目錄")
-                        .desired_width(420.0),
-                );
                 if ui.button("選擇資料夾").clicked() {
                     self.pick_workspace(ctx);
                 }
@@ -1988,35 +2448,301 @@ impl App {
                     self.config.save();
                     self.settings_status = "已儲存".to_owned();
                 }
+                ui.label(&self.settings_status);
             });
-            ui.label(&self.settings_status);
-
-            ui.add_space(16.0);
-            ui.label(egui::RichText::new("關於").strong());
-            ui.label(format!(
-                "DeepSeek Harness (Rust) v{} — egui 原生介面 + ACP 後端，無 webview。",
-                env!("CARGO_PKG_VERSION")
-            ));
-
-            if !self.log_lines.is_empty() {
-                ui.add_space(16.0);
-                ui.label(egui::RichText::new("後端日誌").strong());
+        });
+        if !self.log_lines.is_empty() {
+            ui.add_space(14.0);
+            egui::CollapsingHeader::new("後端日誌").show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(220.0)
+                    .max_height(200.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for line in &self.log_lines {
-                            ui.label(egui::RichText::new(line).small().monospace());
+                            ui.label(
+                                egui::RichText::new(line).small().monospace(),
+                            );
                         }
                     });
+            });
+        }
+    }
+
+    fn settings_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                "DeepSeek Harness (Rust)",
+                "egui 原生介面 + ACP 後端，無 webview",
+                |ui| {
+                    ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                },
+            );
+            ui.separator();
+            setting_row(ui, "檢查更新", "向 GitHub 查詢最新 release", |ui| {
+                let checking =
+                    matches!(self.update_state, UpdateState::Checking);
+                if ui
+                    .add_enabled(!checking, egui::Button::new("檢查更新"))
+                    .clicked()
+                {
+                    self.start_update_check(ctx);
+                }
+            });
+            match &self.update_state {
+                UpdateState::Idle => {}
+                UpdateState::Checking => {
+                    ui.label(
+                        egui::RichText::new("檢查中…").small().weak(),
+                    );
+                }
+                UpdateState::Done(Ok(info)) => {
+                    if info.newer {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "有新版本 {}",
+                                    info.tag
+                                ))
+                                .color(ACCENT),
+                            );
+                            if ui.button("開啟 release 頁").clicked() {
+                                open_url(&info.url);
+                            }
+                        });
+                    } else {
+                        ui.label(format!(
+                            "已是最新版本（最新 release：{}）",
+                            info.tag
+                        ));
+                    }
+                }
+                UpdateState::Done(Err(e)) => {
+                    ui.label(
+                        egui::RichText::new(format!("檢查失敗：{e}"))
+                            .small()
+                            .color(egui::Color32::from_rgb(255, 130, 130)),
+                    );
+                }
             }
+        });
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("致謝").strong());
+        ui.add_space(8.0);
+        settings_card(ui, |ui| {
+            let credits = [
+                (
+                    "DeepSeek Harness",
+                    "官方後端（dsh）：模型、工具、插件與 session",
+                    INSTALL_URL,
+                ),
+                (
+                    "egui / eframe",
+                    "原生即時模式 UI 框架",
+                    "https://github.com/emilk/egui",
+                ),
+                (
+                    "Segoe Fluent Icons",
+                    "Windows 11 系統圖示字型（執行時載入，不打包）",
+                    "https://learn.microsoft.com/en-us/windows/apps/design/style/segoe-fluent-icons-font",
+                ),
+                (
+                    "dsh-market",
+                    "插件市場索引與官方插件邏輯",
+                    "https://github.com/dsh-market/dsh-market",
+                ),
+            ];
+            for (i, (name, desc, url)) in credits.iter().enumerate() {
+                setting_row(ui, name, desc, |ui| {
+                    if ui.link("開啟").clicked() {
+                        open_url(url);
+                    }
+                });
+                if i + 1 < credits.len() {
+                    ui.separator();
+                }
+            }
+        });
+    }
+
+    /// Real update check: GitHub Releases API on a worker thread.
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        self.update_state = UpdateState::Checking;
+        let tx = self.app_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = check_latest_release();
+            let _ = tx.send(AppEvent::UpdateChecked(result));
+            ctx.request_repaint();
         });
     }
 }
 
+/// One settings group card: rounded fill, hairline stroke, padded rows.
+fn settings_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(12.0)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Card row: title + description on the left, control on the right.
+fn setting_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    desc: &str,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 240.0).max(160.0));
+            ui.label(egui::RichText::new(title).size(14.5));
+            if !desc.is_empty() {
+                ui.label(egui::RichText::new(desc).small().weak());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            control(ui);
+        });
+    });
+}
+
+/// Big theme choice card (official style): icon over label,
+/// accent border + stronger fill when selected.
+fn theme_card(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    fallback: &str,
+    label: &str,
+    selected: bool,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(150.0, 92.0), egui::Sense::click());
+    let dark = ui.visuals().dark_mode;
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        12.0,
+        if selected {
+            row_selected(dark)
+        } else if response.hovered() {
+            row_hover(dark)
+        } else {
+            ui.visuals().faint_bg_color
+        },
+    );
+    if selected {
+        painter.rect_stroke(
+            rect,
+            12.0,
+            egui::Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = text_primary(dark);
+    if ICON_FONT_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        painter.text(
+            egui::pos2(rect.center().x, rect.center().y - 14.0),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::new(22.0, egui::FontFamily::Name("icons".into())),
+            color,
+        );
+    } else {
+        painter.text(
+            egui::pos2(rect.center().x, rect.center().y - 14.0),
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(20.0),
+            color,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.center().x, rect.center().y + 18.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    response.clicked()
+}
+
+/// GET the latest GitHub release and compare its tag with our version.
+fn check_latest_release() -> Result<UpdateInfo, String> {
+    // native-tls (Schannel on Windows) must be selected explicitly;
+    // ureq's default provider is rustls, which we don't compile in.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent
+        .get(
+            "https://api.github.com/repos/syuankai/Deepseek-harness-with-rust/releases/latest",
+        )
+        .header(
+            "User-Agent",
+            concat!("deepseek-harness-rust/", env!("CARGO_PKG_VERSION")),
+        )
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let json: Value =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let tag = json["tag_name"]
+        .as_str()
+        .ok_or_else(|| "回應缺少 tag_name".to_owned())?
+        .to_owned();
+    let url = json["html_url"].as_str().unwrap_or_default().to_owned();
+    let newer = parse_semver(&tag) > parse_semver(env!("CARGO_PKG_VERSION"));
+    Ok(UpdateInfo { tag, url, newer })
+}
+
+/// "v0.5.0" / "0.5.0" -> (0, 5, 0); non-numeric parts count as 0.
+fn parse_semver(text: &str) -> (u64, u64, u64) {
+    let mut parts = text
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-'])
+        .map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Apply the base UI font size to egui's text styles.
+fn apply_font_size(ctx: &egui::Context, size: f32) {
+    let size = size.clamp(12.0, 20.0);
+    ctx.global_style_mut(|style| {
+        for (text_style, font) in style.text_styles.iter_mut() {
+            font.size = match text_style {
+                egui::TextStyle::Heading => size + 8.0,
+                egui::TextStyle::Small => (size - 2.5).max(9.0),
+                egui::TextStyle::Monospace => size - 1.0,
+                _ => size,
+            };
+        }
+    });
+}
+
 /// Microsoft JhengHei first (memory-mapped, not copied into RAM), then the
 /// bundled defaults, then the system font provider as final fallback.
-fn install_fonts(ctx: &egui::Context) {
+fn install_fonts(ctx: &egui::Context, use_msjh: bool) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates: Vec<PathBuf> = {
         #[allow(unused_mut)]
@@ -2033,6 +2759,9 @@ fn install_fonts(ctx: &egui::Context) {
         v
     };
     for path in candidates {
+        if !use_msjh {
+            break;
+        }
         if let Ok(file) = std::fs::File::open(&path) {
             // SAFETY: system font file, read-only mapping; we never write it.
             if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
@@ -2102,14 +2831,27 @@ fn main() -> eframe::Result {
         let full = args.get(4).map(String::as_str) == Some("full");
         std::process::exit(plugin_ui::run_window(&url, &title, full));
     }
+    // Config is read up front: the renderer choice must be known before
+    // the window exists, and appearance applies from the first frame.
+    let config = Config::load();
+    ANIMATIONS.store(
+        config.animations,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let renderer = if config.renderer == "wgpu" {
+        eframe::Renderer::Wgpu
+    } else {
+        eframe::Renderer::Glow
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([640.0, 440.0])
             .with_title("DeepSeek Harness"),
-        // Lean rendering pipeline: OpenGL, no MSAA, no depth/stencil buffers
+        // Lean rendering pipeline: no MSAA, no depth/stencil buffers
         // (egui doesn't need them; they only cost GPU memory).
-        renderer: eframe::Renderer::Glow,
+        // Glow (OpenGL) by default; WGPU selectable in settings.
+        renderer,
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
@@ -2118,14 +2860,16 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DeepSeek Harness",
         options,
-        Box::new(|cc| {
-            cc.egui_ctx.set_visuals(polished_visuals());
+        Box::new(move |cc| {
+            cc.egui_ctx
+                .set_visuals(visuals_for(&config.theme, &cc.egui_ctx));
             cc.egui_ctx.global_style_mut(|style| {
                 style.spacing.item_spacing = egui::vec2(8.0, 6.0);
                 style.spacing.button_padding = egui::vec2(10.0, 5.0);
             });
-            install_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            install_fonts(&cc.egui_ctx, config.font_family != "system");
+            apply_font_size(&cc.egui_ctx, config.font_size);
+            Ok(Box::new(App::new(config)))
         }),
     )
 }

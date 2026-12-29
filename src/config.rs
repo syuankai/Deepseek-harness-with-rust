@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     /// Manual backend path override (empty = auto-detect).
     #[serde(default)]
@@ -21,6 +21,53 @@ pub struct Config {
     /// Local conversation index, newest first.
     #[serde(default)]
     pub conversations: Vec<ConversationMeta>,
+    /// UI font: "msjh" (Microsoft JhengHei, default) or "system".
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    /// Base UI font size in px (12-20).
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    /// Appearance: "dark" (default), "light" or "system".
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Renderer chosen at startup: "glow" (default) or "wgpu".
+    #[serde(default = "default_renderer")]
+    pub renderer: String,
+    /// UI transition animations on/off.
+    #[serde(default = "default_true")]
+    pub animations: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            backend_override: String::new(),
+            workspace: String::new(),
+            sidebar_open: true,
+            conversations: Vec::new(),
+            font_family: default_font_family(),
+            font_size: default_font_size(),
+            theme: default_theme(),
+            renderer: default_renderer(),
+            animations: true,
+        }
+    }
+}
+
+fn default_font_family() -> String {
+    "msjh".to_owned()
+}
+
+fn default_font_size() -> f32 {
+    14.0
+}
+
+fn default_theme() -> String {
+    "dark".to_owned()
+}
+
+fn default_renderer() -> String {
+    "glow".to_owned()
 }
 
 fn default_true() -> bool {
