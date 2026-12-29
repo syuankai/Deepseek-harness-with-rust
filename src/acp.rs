@@ -317,7 +317,7 @@ impl AcpClient {
         &self,
         session_id: &str,
         config_id: &str,
-        value: &str,
+        value: &Value,
         events: Sender<BackendEvent>,
     ) {
         let sid = session_id.to_owned();
@@ -491,7 +491,7 @@ mod tests {
         client.initialize(tx.clone());
 
         let mut session_id: String;
-        let mut model_value = String::new();
+        let mut model_value = Value::Null;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut stage = 0;
         let mut web_url = String::new();
@@ -525,7 +525,7 @@ mod tests {
                         .as_array()
                         .and_then(|a| a.iter().find(|o| o["id"] == "model"))
                         .expect("model config option from backend");
-                    model_value = model["currentValue"].as_str().unwrap().to_owned();
+                    model_value = model["currentValue"].clone();
                     let groups = model["options"].as_array().expect("model groups");
                     assert!(!groups.is_empty(), "backend returned no enabled models");
                     client.set_config_option(
@@ -541,7 +541,7 @@ mod tests {
                         .as_array()
                         .and_then(|a| a.iter().find(|o| o["id"] == "model"))
                         .expect("model option after switch");
-                    assert_eq!(model["currentValue"].as_str().unwrap(), model_value);
+                    assert_eq!(model["currentValue"], model_value);
                     stage = 3;
                     if web_url.starts_with("http://127.0.0.1:") {
                         return; // success

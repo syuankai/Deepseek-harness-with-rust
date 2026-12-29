@@ -75,73 +75,227 @@ struct Attachment {
     is_image: bool,
 }
 
-#[derive(Clone, Default)]
+/// One selectable value of a backend config option. The value is kept
+/// as raw JSON (string / bool / number / ...) and sent back to the
+/// backend verbatim — plugin-provided options are not always strings.
+#[derive(Clone)]
 struct Choice {
-    value: String,
+    value: Value,
     name: String,
     group: String,
 }
 
-#[derive(Clone, Default)]
-struct SessionOptions {
-    models: Vec<Choice>,
-    current_model_value: String,
-    current_model_name: String,
-    efforts: Vec<Choice>,
-    current_effort_value: String,
-    current_effort_name: String,
+/// One backend config option (model, reasoning effort, or anything a
+/// plugin added, e.g. an agent-team toggle). All select-type options
+/// are kept, not just the two we know by name.
+#[derive(Clone)]
+struct ConfigOption {
+    id: String,
+    name: String,
+    #[allow(dead_code)]
+    category: String,
+    current: Value,
+    current_name: String,
+    choices: Vec<Choice>,
 }
 
-fn parse_options(config_options: &Value) -> SessionOptions {
-    let mut out = SessionOptions::default();
-    let Some(arr) = config_options.as_array() else {
-        return out;
-    };
-    for opt in arr {
-        let id = opt["id"].as_str().unwrap_or_default();
-        let current = opt["currentValue"].as_str().unwrap_or_default().to_owned();
-        let mut choices = Vec::new();
-        if let Some(groups) = opt["options"].as_array() {
-            for group in groups {
-                if let Some(inner) = group["options"].as_array() {
-                    // Grouped options (models grouped by provider).
-                    let group_name = group["name"].as_str().unwrap_or_default();
-                    for entry in inner {
-                        choices.push(Choice {
-                            value: entry["value"].as_str().unwrap_or_default().to_owned(),
-                            name: entry["name"].as_str().unwrap_or_default().to_owned(),
-                            group: group_name.to_owned(),
-                        });
-                    }
-                } else {
-                    choices.push(Choice {
-                        value: group["value"].as_str().unwrap_or_default().to_owned(),
-                        name: group["name"].as_str().unwrap_or_default().to_owned(),
-                        group: String::new(),
-                    });
+#[derive(Clone, Default)]
+struct SessionOptions {
+    options: Vec<ConfigOption>,
+}
+
+impl SessionOptions {
+    fn get(&self, id: &str) -> Option<&ConfigOption> {
+        self.options.iter().find(|o| o.id == id)
+    }
+    fn model(&self) -> Option<&ConfigOption> {
+        self.get("model")
+    }
+    fn effort(&self) -> Option<&ConfigOption> {
+        self.get("reasoning_effort")
+    }
+    fn current_model_name(&self) -> String {
+        self.model()
+            .map(|o| o.current_name.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Human-readable form of a raw option value. Model values are opaque
+/// JSON strings like `["provider","model"]`; show the model part.
+fn value_display(value: &Value) -> String {
+    match value {
+        Value::String(s) => {
+            if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(s) {
+                if let Some(last) = parts.last().and_then(Value::as_str) {
+                    return last.to_owned();
                 }
             }
+            s.clone()
+        }
+        Value::Bool(true) => "開啟".to_owned(),
+        Value::Bool(false) => "關閉".to_owned(),
+        Value::Null => "—".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn entry_name(entry: &Value) -> Option<String> {
+    for key in ["name", "label", "title", "displayName", "description"] {
+        if let Some(name) = entry[key].as_str() {
+            if !name.trim().is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Recursively collect choices: entries may be plain values, {value,
+/// name} objects, provider groups {name, options:[...]}, or an option
+/// that is itself selectable and also has children.
+fn collect_choices(entries: &[Value], group: &str, out: &mut Vec<Choice>) {
+    for entry in entries {
+        let children = entry["options"].as_array();
+        let own_value = if entry.is_object() {
+            entry.get("value").or_else(|| entry.get("id")).cloned()
+        } else if entry.is_string() || entry.is_number() || entry.is_boolean() {
+            Some(entry.clone())
+        } else {
+            None
+        };
+        match (own_value, children) {
+            (Some(value), children) => {
+                let name = entry_name(entry)
+                    .unwrap_or_else(|| value_display(&value));
+                if !out.iter().any(|c| c.value == value) {
+                    out.push(Choice {
+                        value,
+                        name: name.clone(),
+                        group: group.to_owned(),
+                    });
+                }
+                if let Some(children) = children {
+                    collect_choices(children, &name, out);
+                }
+            }
+            (None, Some(children)) => {
+                let group_name = entry_name(entry)
+                    .unwrap_or_else(|| group.to_owned());
+                collect_choices(children, &group_name, out);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// Parse the backend's session configOptions tolerantly: plugin-added
+/// models/options may use non-string values, missing names, nested
+/// groups, or boolean toggles, and none of that may drop them.
+fn parse_options(config_options: &Value) -> SessionOptions {
+    let mut out = SessionOptions::default();
+    let entries: Vec<Value> = match config_options {
+        Value::Array(arr) => arr.clone(),
+        // Some backends key options by id instead of listing them.
+        Value::Object(map) => map
+            .iter()
+            .map(|(id, opt)| {
+                let mut opt = opt.clone();
+                if opt["id"].is_null() {
+                    opt["id"] = json!(id);
+                }
+                opt
+            })
+            .collect(),
+        _ => return out,
+    };
+    for opt in &entries {
+        let id = ["id", "configId", "key"]
+            .iter()
+            .find_map(|k| opt[k].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let current = ["currentValue", "current_value", "value", "defaultValue"]
+            .iter()
+            .find_map(|k| opt.get(*k))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut choices = Vec::new();
+        if let Some(groups) = opt["options"].as_array() {
+            collect_choices(groups, "", &mut choices);
+        }
+        // Boolean toggles (common for plugin options) may carry no
+        // choice list; synthesize on/off so they stay switchable.
+        let kind = opt["type"].as_str().unwrap_or_default();
+        if choices.is_empty() && (kind == "boolean" || current.is_boolean()) {
+            choices = vec![
+                Choice {
+                    value: json!(true),
+                    name: "開啟".to_owned(),
+                    group: String::new(),
+                },
+                Choice {
+                    value: json!(false),
+                    name: "關閉".to_owned(),
+                    group: String::new(),
+                },
+            ];
+        }
+        if choices.is_empty() && kind != "select" && !kind.is_empty() {
+            continue; // text/number inputs etc. are not menu material
         }
         let current_name = choices
             .iter()
             .find(|c| c.value == current)
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| current.clone());
-        match id {
-            "model" => {
-                out.models = choices;
-                out.current_model_value = current;
-                out.current_model_name = current_name;
-            }
-            "reasoning_effort" => {
-                out.efforts = choices;
-                out.current_effort_value = current;
-                out.current_effort_name = current_name;
-            }
-            _ => {}
-        }
+            .unwrap_or_else(|| value_display(&current));
+        let name = entry_name(opt).unwrap_or_else(|| match id.as_str() {
+            "model" => "模型".to_owned(),
+            "reasoning_effort" => "推理等級".to_owned(),
+            other => other.to_owned(),
+        });
+        out.options.push(ConfigOption {
+            id,
+            name,
+            category: opt["category"].as_str().unwrap_or_default().to_owned(),
+            current,
+            current_name,
+            choices,
+        });
     }
     out
+}
+
+/// Empty-state headline, re-rolled on each launch / new conversation.
+const EMPTY_TITLES: &[&str] = &[
+    "探索未至之境",
+    "今天想構建什麼？",
+    "把想法變成現實",
+    "從一行程式開始",
+    "有什麼新點子？",
+    "讓我們動手吧",
+    "未知的領域，等你開拓",
+    "寫下你的下一步",
+    "靈感從這裡出發",
+    "準備好大幹一場了嗎？",
+    "探索、構建、迭代",
+    "你的下一個專案在等你",
+];
+
+fn random_empty_title() -> String {
+    // Time-seeded xorshift; no rand dependency for one headline.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut x = seed ^ 0x2545_f491_4f6c_dd1d;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    EMPTY_TITLES[(x % EMPTY_TITLES.len() as u64) as usize].to_owned()
 }
 
 enum AppEvent {
@@ -226,6 +380,12 @@ struct App {
     conversation_search: String,
     focus_search: bool,
     effort_drag: Option<f32>,
+    // model menu (model + reasoning + plugin options in one popup)
+    model_menu_open: bool,
+    model_menu_section: Option<String>,
+    model_search: String,
+    refreshing_options: bool,
+    empty_title: String,
     plugin_ui_page: plugin_ui::PluginUiPage,
     plugin_page: plugins::PluginPage,
     file_browser: Option<files::FileBrowser>,
@@ -279,6 +439,11 @@ impl App {
             conversation_search: String::new(),
             focus_search: false,
             effort_drag: None,
+            model_menu_open: false,
+            model_menu_section: None,
+            model_search: String::new(),
+            refreshing_options: false,
+            empty_title: random_empty_title(),
             plugin_ui_page: plugin_ui::PluginUiPage::new(),
             plugin_page: plugins::PluginPage::new(),
             file_browser: None,
@@ -473,8 +638,13 @@ impl App {
             } => {
                 self.options_by_session
                     .insert(session_id, parse_options(&config_options));
+                if self.switching_model {
+                    self.status = "已切換（後端確認）".to_owned();
+                } else if self.refreshing_options {
+                    self.status = "模型清單已更新".to_owned();
+                }
                 self.switching_model = false;
-                self.status = "模型已切換（後端確認）".to_owned();
+                self.refreshing_options = false;
             }
             BackendEvent::Update { session_id, update } => {
                 if self.current_session.as_deref() == Some(&session_id) {
@@ -507,6 +677,7 @@ impl App {
             }
             BackendEvent::Error { context, message } => {
                 self.switching_model = false;
+                self.refreshing_options = false;
                 if context == "session/prompt" {
                     self.messages
                         .push(Message::simple(MsgKind::Error, message));
@@ -638,6 +809,7 @@ impl App {
 
 impl App {
     fn new_chat(&mut self) {
+        self.empty_title = random_empty_title();
         if let Some(client) = &self.client {
             self.messages.clear();
             self.assistant_turn = None;
@@ -995,8 +1167,10 @@ fn polished_visuals() -> egui::Visuals {
     // Fluent dark: near-black layered surfaces, hairline strokes,
     // one accent blue (#4CC2FF family), soft 8px rounding.
     let mut v = egui::Visuals::dark();
-    v.panel_fill = egui::Color32::from_rgb(26, 26, 26);
-    v.window_fill = egui::Color32::from_rgb(32, 32, 32);
+    v.panel_fill = egui::Color32::from_rgb(28, 28, 28);
+    v.window_fill = egui::Color32::from_rgb(36, 36, 36);
+    v.popup_shadow = soft_shadow(true);
+    v.window_shadow = soft_shadow(true);
     v.faint_bg_color = egui::Color32::from_rgb(43, 43, 43);
     v.extreme_bg_color = egui::Color32::from_rgb(18, 18, 18);
     v.selection.bg_fill = egui::Color32::from_rgb(38, 84, 124);
@@ -1025,7 +1199,7 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 194, 255);
 
 fn sidebar_bg(dark: bool) -> egui::Color32 {
     if dark {
-        egui::Color32::from_rgb(23, 23, 23)
+        egui::Color32::from_rgb(21, 21, 21)
     } else {
         egui::Color32::from_rgb(238, 238, 238)
     }
@@ -1063,11 +1237,87 @@ fn text_secondary(dark: bool) -> egui::Color32 {
     }
 }
 
+fn hairline(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(62, 62, 62)
+    } else {
+        egui::Color32::from_rgb(208, 208, 208)
+    }
+}
+
+/// Raised card surface (composer, menus, modals).
+fn card_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(43, 43, 43)
+    } else {
+        egui::Color32::from_rgb(255, 255, 255)
+    }
+}
+
+/// Soft Fluent drop shadow for floating surfaces.
+fn soft_shadow(dark: bool) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 6],
+        blur: 24,
+        spread: 0,
+        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 110 } else { 48 }),
+    }
+}
+
+/// One row of the model menu: label left, current value + chevron
+/// right (official style), hover reveal. Returns true when clicked.
+fn menu_row(ui: &mut egui::Ui, label: &str, value: &str, chevron: bool) -> bool {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
+    let dark = ui.visuals().dark_mode;
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 10.0, row_hover(dark));
+    }
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.min.x + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        text_primary(dark),
+    );
+    let mut right = rect.max.x - 14.0;
+    if chevron {
+        painter.text(
+            egui::pos2(right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "›",
+            egui::FontId::proportional(18.0),
+            text_secondary(dark),
+        );
+        right -= 18.0;
+    }
+    if !value.is_empty() {
+        // Truncate long values so the row never overflows the menu.
+        let shown: String = if value.chars().count() > 24 {
+            format!("{}…", value.chars().take(23).collect::<String>())
+        } else {
+            value.to_owned()
+        };
+        painter.text(
+            egui::pos2(right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shown,
+            egui::FontId::proportional(14.0),
+            text_secondary(dark),
+        );
+    }
+    response.clicked()
+}
+
 /// Fluent light theme: layered near-white surfaces, same accent/rounding.
 fn light_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::light();
     v.panel_fill = egui::Color32::from_rgb(243, 243, 243);
     v.window_fill = egui::Color32::from_rgb(250, 250, 250);
+    v.popup_shadow = soft_shadow(false);
+    v.window_shadow = soft_shadow(false);
     v.faint_bg_color = egui::Color32::from_rgb(235, 235, 235);
     v.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
     v.selection.bg_fill = egui::Color32::from_rgb(178, 218, 248);
@@ -1139,7 +1389,7 @@ fn nav_row(
 ) -> bool {
     let width = ui.available_width();
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
     let dark = ui.visuals().dark_mode;
     let hover_t = if animations_on() {
         ui.ctx().animate_bool_responsive(
@@ -1308,7 +1558,11 @@ impl eframe::App for App {
                     .as_ref()
                     .and_then(|id| self.config.title_for(id))
                     .unwrap_or("DeepSeek Harness");
-                ui.label(egui::RichText::new(title).strong());
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(14.5)
+                        .color(text_secondary(ui.visuals().dark_mode)),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((used, size)) = self.usage {
                         let frac = (used as f32 / size as f32).clamp(0.0, 1.0);
@@ -1592,7 +1846,7 @@ impl App {
                     // Conversation rows: no icon, indented like the official list.
                     let width = ui.available_width();
                     let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(width, 36.0),
+                        egui::vec2(width, 38.0),
                         egui::Sense::click(),
                     );
                     let painter = ui.painter();
@@ -1649,14 +1903,13 @@ impl App {
     /// The composer box, shared by the centered empty state and the
     /// bottom-pinned conversation state.
     fn composer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let dark = ui.visuals().dark_mode;
         egui::Frame::new()
-            .fill(egui::Color32::from_rgb(43, 43, 43))
+            .fill(card_bg(dark))
             .corner_radius(20.0)
             .inner_margin(egui::Margin::symmetric(16, 12))
-            .stroke(egui::Stroke::new(
-                1.0,
-                egui::Color32::from_rgb(66, 66, 66),
-            ))
+            .stroke(egui::Stroke::new(1.0, hairline(dark)))
+            .shadow(soft_shadow(dark))
             .show(ui, |ui| {
                 if !self.attachments.is_empty() {
                     let mut remove: Option<usize> = None;
@@ -1797,15 +2050,12 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     ui.vertical_centered(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("探索未至之境")
-                                    .size(32.0)
-                                    .strong()
-                                    .color(text_primary(ui.visuals().dark_mode)),
-                            );
-                            badge(ui, "預覽版");
-                        });
+                        ui.label(
+                            egui::RichText::new(&self.empty_title)
+                                .size(34.0)
+                                .strong()
+                                .color(text_primary(ui.visuals().dark_mode)),
+                        );
                     });
                     ui.add_space(26.0);
                     // Workspace selector + current model, above the box.
@@ -1817,7 +2067,7 @@ impl App {
                         {
                             self.pick_workspace(ctx);
                         }
-                        let model = self.current_options().current_model_name;
+                        let model = self.current_options().current_model_name();
                         if !model.is_empty() {
                             ui.label(
                                 egui::RichText::new(model)
@@ -1837,7 +2087,18 @@ impl App {
                             "檢查有什麼可以優化的",
                         ] {
                             if ui
-                                .add(egui::Button::new(text).corner_radius(16.0))
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(text).size(13.5),
+                                    )
+                                    .corner_radius(18.0)
+                                    .min_size(egui::vec2(0.0, 36.0))
+                                    .fill(card_bg(ui.visuals().dark_mode))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        hairline(ui.visuals().dark_mode),
+                                    )),
+                                )
                                 .clicked()
                             {
                                 suggestion = Some(text);
@@ -1912,9 +2173,13 @@ impl App {
             MsgKind::User => {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     egui::Frame::new()
-                        .fill(ui.visuals().widgets.inactive.bg_fill)
-                        .corner_radius(14.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .fill(if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(52, 52, 52)
+                        } else {
+                            egui::Color32::from_rgb(228, 228, 228)
+                        })
+                        .corner_radius(18.0)
+                        .inner_margin(egui::Margin::symmetric(16, 10))
                         .show(ui, |ui| {
                             ui.set_max_width(560.0);
                             ui.add(egui::Label::new(&msg.text).selectable(true).wrap());
@@ -1977,93 +2242,298 @@ impl App {
         }
     }
 
-    /// Model + reasoning selectors next to the send button. The list comes
-    /// from the backend's session configOptions; picking one sends a real
-    /// session/set_config_option and the label only changes when the
-    /// backend confirms.
+    /// Ask the backend for the session's latest configOptions by
+    /// re-setting the current model value (a real request; the reply
+    /// carries the full, current option list, including models a
+    /// plugin added after this session started).
+    fn refresh_options(&mut self) {
+        if self.refreshing_options || self.switching_model {
+            return;
+        }
+        let options = self.current_options();
+        let Some(opt) = options.model().or_else(|| options.options.first()) else {
+            return;
+        };
+        if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
+            self.refreshing_options = true;
+            client.set_config_option(
+                sid,
+                &opt.id.clone(),
+                &opt.current.clone(),
+                self.backend_tx.clone(),
+            );
+        }
+    }
+
+    /// Send a real config-option switch; the UI only updates when the
+    /// backend returns the confirmed configOptions.
+    fn switch_option(&mut self, option_id: &str, value: &Value, label: &str) {
+        if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
+            self.switching_model = true;
+            self.status = format!("向後端切換{label}…");
+            client.set_config_option(
+                sid,
+                option_id,
+                value,
+                self.backend_tx.clone(),
+            );
+        }
+    }
+
+    /// Official-style model button + popup menu: the button shows
+    /// "model effort⌄"; the menu lists 模型 / 推理等級 / any other
+    /// backend (plugin) config options, each expanding in place.
     fn model_picker(&mut self, ui: &mut egui::Ui) {
         let options = self.current_options();
-        if options.models.is_empty() {
+        if options.options.is_empty() {
             ui.label(egui::RichText::new("模型載入中…").small().weak());
             return;
         }
-        let label = if self.switching_model {
-            "切換中…".to_owned()
-        } else {
-            format!("{} ▾", options.current_model_name)
-        };
-        let mut pick: Option<String> = None;
-        ui.menu_button(label, |ui| {
-            let mut last_group = String::new();
-            for choice in &options.models {
-                if choice.group != last_group {
-                    if !choice.group.is_empty() {
-                        ui.label(egui::RichText::new(&choice.group).small().weak());
-                    }
-                    last_group = choice.group.clone();
-                }
-                let selected = choice.value == options.current_model_value;
-                if ui.selectable_label(selected, &choice.name).clicked() {
-                    pick = Some(choice.value.clone());
-                    ui.close();
-                }
-            }
-        });
-        if let Some(value) = pick {
-            if value != options.current_model_value {
-                if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
-                    self.switching_model = true;
-                    self.status = "向後端切換模型…".to_owned();
-                    client.set_config_option(sid, "model", &value, self.backend_tx.clone());
-                }
+        let dark = ui.visuals().dark_mode;
+        let mut label = options.current_model_name();
+        if label.is_empty() {
+            label = "選擇模型".to_owned();
+        }
+        if let Some(effort) = options.effort() {
+            label = format!("{label}  {}", effort.current_name);
+        }
+        if self.switching_model {
+            label = "切換中…".to_owned();
+        }
+        let chevron = if self.model_menu_open { "⌃" } else { "⌄" };
+        let response = ui.add(
+            egui::Button::new(
+                egui::RichText::new(format!("{label} {chevron}"))
+                    .size(14.0)
+                    .color(text_primary(dark)),
+            )
+            .corner_radius(17.0)
+            .min_size(egui::vec2(0.0, 34.0))
+            .fill(if self.model_menu_open {
+                row_selected(dark)
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .stroke(egui::Stroke::NONE),
+        );
+        if response.clicked() {
+            self.model_menu_open = !self.model_menu_open;
+            if self.model_menu_open {
+                // Opening the menu refreshes the list once, so models
+                // added via plugins / the official UI show up.
+                self.model_menu_section = None;
+                self.model_search.clear();
+                self.refresh_options();
             }
         }
 
-        if options.efforts.len() > 1 {
-            // Codex-style reasoning effort slider: drag across the
-            // backend's effort levels; releasing sends the real switch.
-            let current_idx = options
-                .efforts
-                .iter()
-                .position(|c| c.value == options.current_effort_value)
-                .unwrap_or(0);
-            let mut idx = self.effort_drag.unwrap_or(current_idx as f32);
-            ui.label(egui::RichText::new("思考").small().weak());
-            ui.spacing_mut().slider_width = 130.0;
-            let slider = ui.add(
-                egui::Slider::new(&mut idx, 0.0..=(options.efforts.len() - 1) as f32)
-                    .step_by(1.0)
-                    .show_value(false),
-            );
-            let shown = options.efforts
-                [(idx.round() as usize).min(options.efforts.len() - 1)]
-                .name
-                .clone();
-            ui.label(egui::RichText::new(shown).small().strong());
-            if slider.dragged() || slider.changed() && !slider.drag_stopped() {
-                self.effort_drag = Some(idx);
-            }
-            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-                self.effort_drag = None;
-                let value = options.efforts
-                    [(idx.round() as usize).min(options.efforts.len() - 1)]
-                    .value
-                    .clone();
-                if value != options.current_effort_value {
-                    if let (Some(client), Some(sid)) =
-                        (&self.client, &self.current_session)
-                    {
-                        self.switching_model = true;
-                        self.status = "向後端切換思考強度…".to_owned();
-                        client.set_config_option(
-                            sid,
-                            "reasoning_effort",
-                            &value,
-                            self.backend_tx.clone(),
-                        );
+        let popup_id = ui.make_persistent_id("model_menu");
+        let mut pick: Option<(String, Value, String)> = None;
+        let mut manual_refresh = false;
+        let mut section = self.model_menu_section.clone();
+        egui::Popup::new(popup_id, ui.ctx().clone(), &response, ui.layer_id())
+            .open_bool(&mut self.model_menu_open)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::TOP_END)
+            .align_alternatives(&[egui::RectAlign::BOTTOM_END])
+            .gap(8.0)
+            .width(340.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(card_bg(dark))
+                    .corner_radius(16.0)
+                    .stroke(egui::Stroke::new(1.0, hairline(dark)))
+                    .shadow(soft_shadow(dark))
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
+            )
+            .show(|ui| {
+                ui.set_width(324.0);
+                match &section {
+                    None => {
+                        for opt in &options.options {
+                            let row_label = match opt.id.as_str() {
+                                "model" => "模型".to_owned(),
+                                "reasoning_effort" => "推理等級".to_owned(),
+                                _ => opt.name.clone(),
+                            };
+                            if menu_row(ui, &row_label, &opt.current_name, true) {
+                                section = Some(opt.id.clone());
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let refresh_label = if self.refreshing_options {
+                            "重新整理中…"
+                        } else {
+                            "重新整理模型"
+                        };
+                        if menu_row(ui, refresh_label, "", false)
+                            && !self.refreshing_options
+                        {
+                            manual_refresh = true;
+                        }
+                    }
+                    Some(id) => {
+                        let Some(opt) = options.get(id) else {
+                            section = None;
+                            return;
+                        };
+                        // Back row.
+                        if menu_row(ui, "‹ 返回", &opt.name, false) {
+                            section = None;
+                            return;
+                        }
+                        ui.separator();
+                        if opt.id == "reasoning_effort" && opt.choices.len() > 1 {
+                            // Codex-style drag slider across effort
+                            // levels; releasing sends the real switch.
+                            let current_idx = opt
+                                .choices
+                                .iter()
+                                .position(|c| c.value == opt.current)
+                                .unwrap_or(0);
+                            let mut idx =
+                                self.effort_drag.unwrap_or(current_idx as f32);
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.spacing_mut().slider_width = 220.0;
+                                let slider = ui.add(
+                                    egui::Slider::new(
+                                        &mut idx,
+                                        0.0..=(opt.choices.len() - 1) as f32,
+                                    )
+                                    .step_by(1.0)
+                                    .show_value(false),
+                                );
+                                let shown = opt.choices[(idx.round() as usize)
+                                    .min(opt.choices.len() - 1)]
+                                    .name
+                                    .clone();
+                                ui.label(
+                                    egui::RichText::new(shown).strong(),
+                                );
+                                if slider.dragged()
+                                    || (slider.changed() && !slider.drag_stopped())
+                                {
+                                    self.effort_drag = Some(idx);
+                                }
+                                if slider.drag_stopped()
+                                    || (slider.changed() && !slider.dragged())
+                                {
+                                    self.effort_drag = None;
+                                    let choice = &opt.choices[(idx.round()
+                                        as usize)
+                                        .min(opt.choices.len() - 1)];
+                                    if choice.value != opt.current {
+                                        pick = Some((
+                                            opt.id.clone(),
+                                            choice.value.clone(),
+                                            "推理等級".to_owned(),
+                                        ));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.separator();
+                        }
+                        if opt.choices.len() > 8 {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.model_search)
+                                    .hint_text("搜尋…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        let query = self.model_search.trim().to_lowercase();
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                let mut last_group = String::new();
+                                for choice in &opt.choices {
+                                    if !query.is_empty()
+                                        && !choice
+                                            .name
+                                            .to_lowercase()
+                                            .contains(&query)
+                                        && !choice
+                                            .group
+                                            .to_lowercase()
+                                            .contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    if choice.group != last_group {
+                                        if !choice.group.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    &choice.group,
+                                                )
+                                                .small()
+                                                .weak(),
+                                            );
+                                        }
+                                        last_group = choice.group.clone();
+                                    }
+                                    let selected = choice.value == opt.current;
+                                    let text = if selected {
+                                        format!("✓ {}", choice.name)
+                                    } else {
+                                        format!("   {}", choice.name)
+                                    };
+                                    let width = ui.available_width();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(width, 36.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            10.0,
+                                            row_selected(dark),
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            10.0,
+                                            row_hover(dark),
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        egui::pos2(
+                                            rect.min.x + 14.0,
+                                            rect.center().y,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        &text,
+                                        egui::FontId::proportional(14.5),
+                                        if selected {
+                                            text_primary(dark)
+                                        } else {
+                                            text_secondary(dark)
+                                        },
+                                    );
+                                    if resp.clicked() && !selected {
+                                        pick = Some((
+                                            opt.id.clone(),
+                                            choice.value.clone(),
+                                            opt.name.clone(),
+                                        ));
+                                    }
+                                }
+                            });
                     }
                 }
-            }
+            });
+        self.model_menu_section = section;
+        if manual_refresh {
+            self.refresh_options();
+        }
+        if let Some((id, value, name)) = pick {
+            self.switch_option(&id, &value, &name);
+            self.model_menu_open = false;
+            self.model_menu_section = None;
         }
     }
 
@@ -2872,4 +3342,48 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new(config)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_options_keeps_plugin_models_and_options() {
+        // Grouped models (official shape) + a plugin boolean toggle +
+        // a plugin select with numeric values and missing names.
+        let opts = parse_options(&json!([
+            {
+                "id": "model", "name": "Model", "type": "select",
+                "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                "options": [
+                    {"group": "deepseek-official", "name": "DeepSeek API",
+                     "options": [
+                        {"value": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                         "name": "deepseek-v4-flash"},
+                        {"value": "[\"plugin\",\"nemotron\"]"}
+                     ]}
+                ]
+            },
+            {"id": "agent_team", "name": "智能體團隊協作",
+             "type": "boolean", "currentValue": false},
+            {"id": "plugin_level", "type": "select", "currentValue": 2,
+             "options": [{"value": 1}, {"value": 2, "name": "高"}]},
+            {"id": "reasoning_effort", "type": "select",
+             "currentValue": "off",
+             "options": [{"value": "off", "name": "Off"},
+                          {"value": "high", "name": "High"}]}
+        ]));
+        let model = opts.model().expect("model option");
+        assert_eq!(model.choices.len(), 2);
+        assert_eq!(model.choices[1].name, "nemotron"); // name fallback
+        assert_eq!(model.current_name, "deepseek-v4-flash");
+        let team = opts.get("agent_team").expect("plugin toggle kept");
+        assert_eq!(team.choices.len(), 2);
+        assert_eq!(team.current_name, "關閉");
+        let level = opts.get("plugin_level").expect("numeric option kept");
+        assert_eq!(level.current, json!(2));
+        assert_eq!(level.current_name, "高");
+        assert!(opts.effort().is_some());
+    }
 }
