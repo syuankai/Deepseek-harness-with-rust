@@ -1,324 +1,1381 @@
-//! DeepSeek Harness, but tiny: a native Rust desktop chat window.
+//! DeepSeek Harness desktop, light edition.
 //!
-//! The official harness is a web app; opening its UI ate ~2 GB of RAM.
-//! This is the opposite bet: egui (immediate-mode, OpenGL) + a blocking
-//! HTTP client on a thread. One exe, no webview, no Node, no browser.
+//! The official desktop app is Electron around a web UI (~1.98 GB RAM with
+//! the interface open). This is a native egui frontend that talks ACP
+//! (Agent Client Protocol, JSON-RPC over stdio) to the *real* harness
+//! backend (`dsh --profile acp`) — same sessions, same models, same tools,
+//! no webview. Every model list, model switch, prompt and permission
+//! answer is a real backend request; nothing is simulated.
 //!
-//! v0.1.0 scope: plain chat with streaming replies. No tools, no plugins,
-//! no agent loop yet — those come after the chat shell feels right.
+//! Startup is staged so the first frame is just the shell:
+//!   stage 1: window + layout
+//!   stage 2: config + backend detection (worker thread)
+//!   stage 3: spawn backend + initialize (worker/reader threads)
+//!   stage 4: session/list + session/new -> enabled model list
+//! The UI thread never blocks on IO.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod api;
+mod acp;
 mod config;
+mod detect;
+mod files;
+mod plugins;
+mod terminal;
 
-use api::{ChatMessage, StreamEvent};
-use config::{Config, MODELS};
+use acp::{AcpClient, BackendEvent};
+use config::Config;
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+const INSTALL_URL: &str = "https://deepseek.com/en/harness";
+/// Cap rendered history; older messages stay in the backend session log.
+const MAX_RENDERED_MESSAGES: usize = 200;
 
 #[derive(Clone, PartialEq)]
-enum Role {
+enum MsgKind {
     User,
     Assistant,
+    Tool,
     Error,
+    System,
 }
 
 struct Message {
-    role: Role,
-    content: String,
+    kind: MsgKind,
+    text: String,
     reasoning: String,
+    tool_call_id: Option<String>,
+    tool_status: String,
 }
 
-struct App {
-    config: Config,
-    show_settings: bool,
-    settings_status: String,
-    messages: Vec<Message>,
-    input: String,
-    /// Some while a reply is streaming in.
-    stream_rx: Option<Receiver<StreamEvent>>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let config = Config::load();
+impl Message {
+    fn simple(kind: MsgKind, text: impl Into<String>) -> Self {
         Self {
-            show_settings: config.api_key.trim().is_empty(),
-            config,
-            settings_status: String::new(),
-            messages: Vec::new(),
-            input: String::new(),
-            stream_rx: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn is_streaming(&self) -> bool {
-        self.stream_rx.is_some()
-    }
-
-    fn send(&mut self, ctx: &egui::Context) {
-        let text = self.input.trim().to_owned();
-        if text.is_empty() || self.is_streaming() {
-            return;
-        }
-        if self.config.api_key.trim().is_empty() {
-            self.show_settings = true;
-            self.settings_status = "先填 API key 才能送出".to_owned();
-            return;
-        }
-        self.input.clear();
-        self.messages.push(Message {
-            role: Role::User,
-            content: text,
+            kind,
+            text: text.into(),
             reasoning: String::new(),
-        });
-        // Placeholder the stream fills in.
-        self.messages.push(Message {
-            role: Role::Assistant,
-            content: String::new(),
-            reasoning: String::new(),
-        });
-
-        let history: Vec<ChatMessage> = self
-            .messages
-            .iter()
-            .filter(|m| m.role != Role::Error && !m.content.is_empty())
-            .map(|m| ChatMessage {
-                role: match m.role {
-                    Role::User => "user".to_owned(),
-                    _ => "assistant".to_owned(),
-                },
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let (tx, rx) = channel();
-        self.stream_rx = Some(rx);
-        self.cancel = Arc::new(AtomicBool::new(false));
-
-        let base_url = self.config.base_url.clone();
-        let api_key = self.config.api_key.trim().to_owned();
-        let model = self.config.model.clone();
-        let cancel = Arc::clone(&self.cancel);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            api::stream_chat(base_url, api_key, model, history, cancel, tx, ctx);
-        });
+            tool_call_id: None,
+            tool_status: String::new(),
+        }
     }
+}
 
-    fn poll_stream(&mut self) {
-        let Some(rx) = &self.stream_rx else { return };
-        let mut finished = false;
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                StreamEvent::Content(piece) => {
-                    if let Some(last) = self.messages.last_mut() {
-                        last.content.push_str(&piece);
+#[derive(Clone)]
+struct Attachment {
+    path: PathBuf,
+    name: String,
+    is_image: bool,
+}
+
+#[derive(Clone, Default)]
+struct Choice {
+    value: String,
+    name: String,
+    group: String,
+}
+
+#[derive(Clone, Default)]
+struct SessionOptions {
+    models: Vec<Choice>,
+    current_model_value: String,
+    current_model_name: String,
+    efforts: Vec<Choice>,
+    current_effort_value: String,
+    current_effort_name: String,
+}
+
+fn parse_options(config_options: &Value) -> SessionOptions {
+    let mut out = SessionOptions::default();
+    let Some(arr) = config_options.as_array() else {
+        return out;
+    };
+    for opt in arr {
+        let id = opt["id"].as_str().unwrap_or_default();
+        let current = opt["currentValue"].as_str().unwrap_or_default().to_owned();
+        let mut choices = Vec::new();
+        if let Some(groups) = opt["options"].as_array() {
+            for group in groups {
+                if let Some(inner) = group["options"].as_array() {
+                    // Grouped options (models grouped by provider).
+                    let group_name = group["name"].as_str().unwrap_or_default();
+                    for entry in inner {
+                        choices.push(Choice {
+                            value: entry["value"].as_str().unwrap_or_default().to_owned(),
+                            name: entry["name"].as_str().unwrap_or_default().to_owned(),
+                            group: group_name.to_owned(),
+                        });
                     }
-                }
-                StreamEvent::Reasoning(piece) => {
-                    if let Some(last) = self.messages.last_mut() {
-                        last.reasoning.push_str(&piece);
-                    }
-                }
-                StreamEvent::Done => finished = true,
-                StreamEvent::Error(err) => {
-                    // Drop the empty assistant placeholder, show the error.
-                    if self
-                        .messages
-                        .last()
-                        .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
-                    {
-                        self.messages.pop();
-                    }
-                    self.messages.push(Message {
-                        role: Role::Error,
-                        content: err,
-                        reasoning: String::new(),
+                } else {
+                    choices.push(Choice {
+                        value: group["value"].as_str().unwrap_or_default().to_owned(),
+                        name: group["name"].as_str().unwrap_or_default().to_owned(),
+                        group: String::new(),
                     });
-                    finished = true;
                 }
             }
         }
-        if finished {
-            self.stream_rx = None;
+        let current_name = choices
+            .iter()
+            .find(|c| c.value == current)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| current.clone());
+        match id {
+            "model" => {
+                out.models = choices;
+                out.current_model_value = current;
+                out.current_model_name = current_name;
+            }
+            "reasoning_effort" => {
+                out.efforts = choices;
+                out.current_effort_value = current;
+                out.current_effort_name = current_name;
+            }
+            _ => {}
         }
+    }
+    out
+}
+
+enum AppEvent {
+    ConfigLoaded(Config),
+    BackendVersion(String),
+    BackendSpawned(AcpClient, PathBuf),
+    BackendSpawnFailed(String),
+    FilesPicked(Vec<PathBuf>),
+    WorkspacePicked(PathBuf),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Chat,
+    Plugins,
+    Files,
+    Terminal,
+    Settings,
+}
+
+struct PermissionPrompt {
+    request_id: Value,
+    tool_title: String,
+    options: Vec<(String, String)>,
+}
+
+struct App {
+    // staged loading
+    started_loading: bool,
+    status: String,
+    config: Config,
+    backend_path: Option<PathBuf>,
+    backend_missing: bool,
+    client: Option<AcpClient>,
+    backend_ready: bool,
+    image_prompts: bool,
+    app_events: Receiver<AppEvent>,
+    app_tx: Sender<AppEvent>,
+    backend_events: Receiver<BackendEvent>,
+    backend_tx: Sender<BackendEvent>,
+
+    view: View,
+    sidebar_open: bool,
+    messages: Vec<Message>,
+    input: String,
+    attachments: Vec<Attachment>,
+
+    // sessions
+    current_session: Option<String>,
+    active_sessions: HashSet<String>,
+    options_by_session: HashMap<String, SessionOptions>,
+    backend_sessions: Vec<(String, String)>, // (id, cwd) from session/list
+    switching_to: Option<String>,
+    prompt_in_flight: Option<String>,
+    assistant_turn: Option<usize>,
+    switching_model: bool,
+    usage: Option<(u64, u64)>,
+
+    backend_version: String,
+    plugin_page: plugins::PluginPage,
+    file_browser: Option<files::FileBrowser>,
+    terminal: terminal::Terminal,
+    permission: Option<PermissionPrompt>,
+    log_lines: Vec<String>,
+    settings_status: String,
+}
+
+impl App {
+    fn new() -> Self {
+        let (app_tx, app_events) = channel();
+        let (backend_tx, backend_events) = channel();
+        Self {
+            started_loading: false,
+            status: "載入中…".to_owned(),
+            config: Config::default(),
+            backend_path: None,
+            backend_missing: false,
+            client: None,
+            backend_ready: false,
+            image_prompts: false,
+            app_events,
+            app_tx,
+            backend_events,
+            backend_tx,
+            view: View::Chat,
+            sidebar_open: true,
+            messages: Vec::new(),
+            input: String::new(),
+            attachments: Vec::new(),
+            current_session: None,
+            active_sessions: HashSet::new(),
+            options_by_session: HashMap::new(),
+            backend_sessions: Vec::new(),
+            switching_to: None,
+            prompt_in_flight: None,
+            assistant_turn: None,
+            switching_model: false,
+            usage: None,
+            backend_version: String::new(),
+            plugin_page: plugins::PluginPage::new(),
+            file_browser: None,
+            terminal: terminal::Terminal::new(),
+            permission: None,
+            log_lines: Vec::new(),
+            settings_status: String::new(),
+        }
+    }
+
+    fn workspace(&self) -> String {
+        if self.config.workspace.trim().is_empty() {
+            detect::default_workspace().to_string_lossy().into_owned()
+        } else {
+            self.config.workspace.clone()
+        }
+    }
+
+    fn current_options(&self) -> SessionOptions {
+        self.current_session
+            .as_ref()
+            .and_then(|id| self.options_by_session.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Stage 2+3 on a worker thread: load config, detect backend, spawn it.
+    fn start_loading(&mut self, ctx: &egui::Context) {
+        self.started_loading = true;
+        self.status = "讀取設定、偵測後端…".to_owned();
+        let app_tx = self.app_tx.clone();
+        let backend_tx = self.backend_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let config = Config::load();
+            let workspace = if config.workspace.trim().is_empty() {
+                detect::default_workspace()
+            } else {
+                PathBuf::from(config.workspace.trim())
+            };
+            let found = detect::find_backend(&config.backend_override);
+            let _ = app_tx.send(AppEvent::ConfigLoaded(config));
+            ctx.request_repaint();
+            match found {
+                Some(path) => match AcpClient::spawn(&path, &workspace, backend_tx, ctx.clone())
+                {
+                    Ok(client) => {
+                        // Real backend version, for plugin compatibility checks.
+                        let version = run_backend_version(&path);
+                        let _ = app_tx.send(AppEvent::BackendVersion(version));
+                        let _ = app_tx.send(AppEvent::BackendSpawned(client, path));
+                    }
+                    Err(e) => {
+                        let _ = app_tx.send(AppEvent::BackendSpawnFailed(e));
+                    }
+                },
+                None => {
+                    let _ = app_tx.send(AppEvent::BackendSpawnFailed(
+                        "找不到 DeepSeek Harness 後端（dsh）".to_owned(),
+                    ));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn reconnect(&mut self, ctx: &egui::Context) {
+        self.client = None;
+        self.backend_ready = false;
+        self.backend_missing = false;
+        self.current_session = None;
+        self.active_sessions.clear();
+        self.started_loading = false;
+        self.start_loading(ctx);
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.app_events.try_recv() {
+            match event {
+                AppEvent::ConfigLoaded(config) => {
+                    self.sidebar_open = config.sidebar_open;
+                    self.config = config;
+                    self.status = "啟動後端…".to_owned();
+                }
+                AppEvent::BackendVersion(version) => {
+                    self.backend_version = version;
+                }
+                AppEvent::BackendSpawned(client, path) => {
+                    self.backend_path = Some(path);
+                    self.status = "連接後端（initialize）…".to_owned();
+                    client.initialize(self.backend_tx.clone());
+                    self.client = Some(client);
+                }
+                AppEvent::BackendSpawnFailed(message) => {
+                    self.backend_missing = true;
+                    self.status = message;
+                }
+                AppEvent::FilesPicked(paths) => {
+                    for path in paths {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        let is_image = matches!(
+                            path.extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "gif"
+                        );
+                        self.attachments.push(Attachment { path, name, is_image });
+                    }
+                }
+                AppEvent::WorkspacePicked(path) => {
+                    if let Some(browser) = &mut self.file_browser {
+                        browser.set_root(path.clone());
+                    }
+                    self.config.workspace = path.to_string_lossy().into_owned();
+                    self.config.save();
+                    self.settings_status =
+                        "工作區已更新，之後的新對話會用這個資料夾".to_owned();
+                }
+            }
+        }
+
+        while let Ok(event) = self.backend_events.try_recv() {
+            self.handle_backend_event(event, ctx);
+        }
+    }
+
+    fn handle_backend_event(&mut self, event: BackendEvent, _ctx: &egui::Context) {
+        match event {
+            BackendEvent::Ready {
+                agent_name,
+                image_prompts,
+            } => {
+                self.backend_ready = true;
+                self.image_prompts = image_prompts;
+                self.status = format!("已連接 {agent_name}，載入對話與模型…");
+                if let Some(client) = &self.client {
+                    client.list_sessions(self.backend_tx.clone());
+                    let cwd = self.workspace();
+                    client.new_session(&cwd, self.backend_tx.clone());
+                }
+                let backend = self.backend_path.clone();
+                self.plugin_page
+                    .ensure_market_installed(backend.as_deref(), _ctx);
+            }
+            BackendEvent::SessionList(sessions) => {
+                self.backend_sessions = sessions;
+            }
+            BackendEvent::SessionActive {
+                session_id,
+                config_options,
+                is_new,
+            } => {
+                self.active_sessions.insert(session_id.clone());
+                self.options_by_session
+                    .insert(session_id.clone(), parse_options(&config_options));
+                let is_switch_target = self.switching_to.as_deref() == Some(&session_id);
+                if self.current_session.is_none() || is_switch_target || is_new {
+                    self.current_session = Some(session_id.clone());
+                    self.switching_to = None;
+                    self.status = "就緒".to_owned();
+                    if !is_new {
+                        self.messages.push(Message::simple(
+                            MsgKind::System,
+                            "已接續後端 session。歷史紀錄保存在後端，這裡顯示接續後的訊息。",
+                        ));
+                    }
+                }
+            }
+            BackendEvent::ConfigUpdated {
+                session_id,
+                config_options,
+            } => {
+                self.options_by_session
+                    .insert(session_id, parse_options(&config_options));
+                self.switching_model = false;
+                self.status = "模型已切換（後端確認）".to_owned();
+            }
+            BackendEvent::Update { session_id, update } => {
+                if self.current_session.as_deref() == Some(&session_id) {
+                    self.apply_update(&update);
+                }
+            }
+            BackendEvent::PermissionRequest {
+                request_id,
+                session_id: _,
+                tool_title,
+                options,
+            } => {
+                self.permission = Some(PermissionPrompt {
+                    request_id,
+                    tool_title,
+                    options,
+                });
+            }
+            BackendEvent::PromptDone {
+                session_id,
+                stop_reason,
+            } => {
+                if self.prompt_in_flight.as_deref() == Some(&session_id) {
+                    self.prompt_in_flight = None;
+                    self.assistant_turn = None;
+                    if stop_reason != "error" {
+                        self.status = "就緒".to_owned();
+                    }
+                }
+            }
+            BackendEvent::Error { context, message } => {
+                self.switching_model = false;
+                if context == "session/prompt" {
+                    self.messages
+                        .push(Message::simple(MsgKind::Error, message));
+                    self.status = "後端回報錯誤".to_owned();
+                } else {
+                    self.status = format!("{context} 失敗：{message}");
+                    self.log_lines.push(format!("[{context}] {message}"));
+                }
+            }
+            BackendEvent::UnsupportedRequest { request_id, method } => {
+                self.log_lines
+                    .push(format!("未支援的後端請求 {method}，已回覆 method not found"));
+                if let Some(client) = &self.client {
+                    client.respond_method_not_found(&request_id);
+                }
+            }
+            BackendEvent::Disconnected(status) => {
+                self.backend_ready = false;
+                self.prompt_in_flight = None;
+                self.status = format!("後端已結束（{status}），到設定頁重新連接");
+            }
+            BackendEvent::Log(line) => {
+                self.log_lines.push(line);
+                if self.log_lines.len() > 200 {
+                    self.log_lines.drain(..100);
+                }
+            }
+        }
+    }
+
+    fn apply_update(&mut self, update: &Value) {
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_message_chunk" => {
+                let text = update["content"]["text"].as_str().unwrap_or_default();
+                if text.is_empty() {
+                    return;
+                }
+                let idx = self.ensure_assistant_turn();
+                self.messages[idx].text.push_str(text);
+            }
+            "agent_thought_chunk" => {
+                let text = update["content"]["text"].as_str().unwrap_or_default();
+                if text.is_empty() {
+                    return;
+                }
+                let idx = self.ensure_assistant_turn();
+                self.messages[idx].reasoning.push_str(text);
+            }
+            "tool_call" => {
+                let mut msg = Message::simple(
+                    MsgKind::Tool,
+                    update["title"].as_str().unwrap_or("工具呼叫"),
+                );
+                msg.tool_call_id = update["toolCallId"].as_str().map(str::to_owned);
+                msg.tool_status = update["status"]
+                    .as_str()
+                    .unwrap_or("in_progress")
+                    .to_owned();
+                self.messages.push(msg);
+                self.assistant_turn = None;
+            }
+            "tool_call_update" => {
+                let id = update["toolCallId"].as_str().unwrap_or_default();
+                if let Some(msg) = self
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.tool_call_id.as_deref() == Some(id))
+                {
+                    msg.tool_status = update["status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+            }
+            "config_option_update" => {
+                if let Some(session_id) = self.current_session.clone() {
+                    self.options_by_session.insert(
+                        session_id,
+                        parse_options(&update["configOptions"]),
+                    );
+                }
+            }
+            "usage_update" => {
+                let used = update["used"].as_u64().unwrap_or_default();
+                let size = update["size"].as_u64().unwrap_or_default();
+                if size > 0 {
+                    self.usage = Some((used, size));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_assistant_turn(&mut self) -> usize {
+        if let Some(idx) = self.assistant_turn {
+            if idx < self.messages.len() {
+                return idx;
+            }
+        }
+        self.messages
+            .push(Message::simple(MsgKind::Assistant, String::new()));
+        let idx = self.messages.len() - 1;
+        self.assistant_turn = Some(idx);
+        idx
+    }
+}
+
+impl App {
+    fn new_chat(&mut self) {
+        if let Some(client) = &self.client {
+            self.messages.clear();
+            self.assistant_turn = None;
+            self.usage = None;
+            self.status = "建立新對話…".to_owned();
+            let cwd = self.workspace();
+            client.new_session(&cwd, self.backend_tx.clone());
+        }
+    }
+
+    fn switch_conversation(&mut self, session_id: &str, cwd: &str) {
+        if self.current_session.as_deref() == Some(session_id) {
+            self.view = View::Chat;
+            return;
+        }
+        self.view = View::Chat;
+        self.messages.clear();
+        self.assistant_turn = None;
+        self.usage = None;
+        if self.active_sessions.contains(session_id) {
+            // Already live in this backend process: just select it.
+            self.current_session = Some(session_id.to_owned());
+            self.status = "就緒".to_owned();
+        } else if let Some(client) = &self.client {
+            self.switching_to = Some(session_id.to_owned());
+            self.status = "接續對話（session/resume）…".to_owned();
+            client.resume_session(session_id, cwd, self.backend_tx.clone());
+        }
+    }
+
+    fn send_prompt(&mut self) {
+        let text = self.input.trim().to_owned();
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        let (Some(client), Some(session_id)) = (&self.client, &self.current_session) else {
+            self.status = "後端尚未就緒".to_owned();
+            return;
+        };
+        if self.prompt_in_flight.is_some() {
+            return;
+        }
+        let client = client.clone();
+        let session_id = session_id.clone();
+        let attachments = std::mem::take(&mut self.attachments);
+        self.input.clear();
+
+        let mut display = text.clone();
+        for att in &attachments {
+            display.push_str(&format!("\n[附件] {}", att.name));
+        }
+        self.messages.push(Message::simple(MsgKind::User, display));
+        self.prompt_in_flight = Some(session_id.clone());
+        self.assistant_turn = None;
+        self.status = "後端工作中…".to_owned();
+
+        // Remember title from the first user message.
+        let title: String = text.chars().take(40).collect();
+        if !title.is_empty() && self.config.title_for(&session_id).is_none() {
+            let cwd = self.workspace();
+            self.config.remember_conversation(&session_id, &title, &cwd);
+        }
+
+        let backend_tx = self.backend_tx.clone();
+        let image_prompts = self.image_prompts;
+        // Reading/encoding attachments and writing the request happen off
+        // the UI thread.
+        std::thread::spawn(move || {
+            let mut content = Vec::new();
+            if !text.is_empty() {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            for att in &attachments {
+                if att.is_image && image_prompts {
+                    match std::fs::read(&att.path) {
+                        Ok(bytes) => {
+                            use base64::Engine;
+                            let mime = match att
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "jpg" | "jpeg" => "image/jpeg",
+                                "webp" => "image/webp",
+                                "gif" => "image/gif",
+                                _ => "image/png",
+                            };
+                            content.push(json!({
+                                "type": "image",
+                                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                                "mimeType": mime,
+                            }));
+                            continue;
+                        }
+                        Err(e) => {
+                            content.push(json!({
+                                "type": "text",
+                                "text": format!("[附件讀取失敗 {}: {e}]", att.name),
+                            }));
+                            continue;
+                        }
+                    }
+                }
+                // Non-image (or backend route can't take images): hand the
+                // backend a real file reference it can open with its tools.
+                let uri = format!(
+                    "file:///{}",
+                    att.path.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+                );
+                content.push(json!({
+                    "type": "resource_link",
+                    "uri": uri,
+                    "name": att.name,
+                }));
+            }
+            client.prompt(&session_id, Value::Array(content), backend_tx);
+        });
+    }
+
+    fn pick_files(&self, ctx: &egui::Context) {
+        let app_tx = self.app_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("加入檔案")
+                .pick_files()
+            {
+                let _ = app_tx.send(AppEvent::FilesPicked(paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn pick_workspace(&self, ctx: &egui::Context) {
+        let app_tx = self.app_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("選擇工作區資料夾")
+                .pick_folder()
+            {
+                let _ = app_tx.send(AppEvent::WorkspacePicked(path));
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+/// `dsh --version` from the real backend binary (for plugin compatibility).
+fn run_backend_version(program: &std::path::Path) -> String {
+    let ext = program
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut cmd = if cfg!(windows) && (ext == "cmd" || ext == "bat") {
+        let mut c = std::process::Command::new("cmd.exe");
+        c.arg("/C").arg(program);
+        c
+    } else {
+        std::process::Command::new(program)
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_stream();
         let ctx = ui.ctx().clone();
+        if !self.started_loading {
+            // First frame renders the shell only; loading starts after it.
+            self.start_loading(&ctx);
+        }
+        self.poll_events(&ctx);
 
+        // ---- top bar: hamburger at the far left, like Codex ----
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("DeepSeek Harness (Rust)");
-                ui.separator();
-                egui::ComboBox::from_id_salt("model_picker")
-                    .selected_text(&self.config.model)
-                    .show_ui(ui, |ui| {
-                        for model in MODELS {
-                            ui.selectable_value(
-                                &mut self.config.model,
-                                model.to_owned(),
-                                model,
+                if ui.button("☰").on_hover_text("切換側邊欄").clicked() {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.config.sidebar_open = self.sidebar_open;
+                    self.config.save();
+                }
+                let title = self
+                    .current_session
+                    .as_ref()
+                    .and_then(|id| self.config.title_for(id))
+                    .unwrap_or("DeepSeek Harness");
+                ui.label(egui::RichText::new(title).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some((used, size)) = self.usage {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "context {}k / {}k",
+                                used / 1000,
+                                size / 1000
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    let dot = if self.backend_ready {
+                        egui::Color32::from_rgb(90, 200, 120)
+                    } else if self.backend_missing {
+                        egui::Color32::from_rgb(230, 90, 90)
+                    } else {
+                        egui::Color32::from_rgb(230, 190, 90)
+                    };
+                    ui.label(egui::RichText::new("●").color(dot).small());
+                    ui.label(egui::RichText::new(&self.status).small().weak());
+                });
+            });
+        });
+
+        // ---- left sidebar: conversations / settings ----
+        if self.sidebar_open {
+            egui::Panel::left("sidebar")
+                .resizable(false)
+                .default_size(260.0)
+                .show(ui, |ui| {
+                    if ui
+                        .add_sized([ui.available_width(), 34.0], egui::Button::new("＋ 新對話"))
+                        .clicked()
+                    {
+                        self.view = View::Chat;
+                        self.new_chat();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("對話").small().weak());
+
+                    // Merge local index (with titles) + backend session/list.
+                    let mut entries: Vec<(String, String, String)> = self
+                        .config
+                        .conversations
+                        .iter()
+                        .map(|c| (c.session_id.clone(), c.title.clone(), c.cwd.clone()))
+                        .collect();
+                    for (id, cwd) in &self.backend_sessions {
+                        if !entries.iter().any(|(e, _, _)| e == id) {
+                            entries.push((id.clone(), "未命名對話".to_owned(), cwd.clone()));
+                        }
+                    }
+                    if let Some(current) = &self.current_session {
+                        if !entries.iter().any(|(e, _, _)| e == current) {
+                            entries.insert(
+                                0,
+                                (current.clone(), "新對話".to_owned(), self.workspace()),
                             );
                         }
-                    });
-                if ui.button("設定").clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-                if ui.button("新對話").clicked() && !self.is_streaming() {
-                    self.messages.clear();
-                }
-                if self.is_streaming() {
-                    ui.spinner();
-                    ui.label("回覆中…");
-                }
-            });
-
-            if self.show_settings {
-                ui.separator();
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("API key");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.api_key)
-                                .password(true)
-                                .hint_text("sk-…")
-                                .desired_width(420.0),
-                        );
-                        ui.end_row();
-                        ui.label("Base URL");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.base_url)
-                                .desired_width(420.0),
-                        );
-                        ui.end_row();
-                        ui.label("模型（可自填）");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.model)
-                                .desired_width(420.0),
-                        );
-                        ui.end_row();
-                    });
-                ui.horizontal(|ui| {
-                    if ui.button("儲存設定").clicked() {
-                        self.settings_status = match self.config.save() {
-                            Ok(()) => "已儲存（%APPDATA%\\DeepseekHarnessRust\\config.json）"
-                                .to_owned(),
-                            Err(e) => format!("儲存失敗：{e}"),
-                        };
                     }
-                    ui.label(&self.settings_status);
+
+                    let mut switch: Option<(String, String)> = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(ui.available_height() - 90.0)
+                        .show(ui, |ui| {
+                            for (id, title, cwd) in &entries {
+                                let selected =
+                                    self.current_session.as_deref() == Some(id.as_str());
+                                let label: String = title.chars().take(28).collect();
+                                if ui
+                                    .selectable_label(selected, label)
+                                    .on_hover_text(cwd)
+                                    .clicked()
+                                {
+                                    switch = Some((id.clone(), cwd.clone()));
+                                }
+                            }
+                            if entries.is_empty() {
+                                ui.label(egui::RichText::new("還沒有對話").small().weak());
+                            }
+                        });
+                    if let Some((id, cwd)) = switch {
+                        self.switch_conversation(&id, &cwd);
+                    }
+
+                    ui.separator();
+                    for (view, label) in [
+                        (View::Chat, "💬 對話"),
+                        (View::Plugins, "🧩 插件"),
+                        (View::Files, "📁 檔案"),
+                        (View::Terminal, "⌨ 終端機"),
+                        (View::Settings, "⚙ 設定"),
+                    ] {
+                        if ui.selectable_label(self.view == view, label).clicked() {
+                            self.view = view;
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(match &self.backend_path {
+                            Some(p) => format!("後端：{}", p.display()),
+                            None => "後端：未連接".to_owned(),
+                        })
+                        .small()
+                        .weak(),
+                    );
                 });
+        }
+
+        // ---- main area ----
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            View::Settings => self.settings_ui(ui, &ctx),
+            View::Chat => self.chat_ui(ui, &ctx),
+            View::Plugins => {
+                let backend = self.backend_path.clone();
+                let version = self.backend_version.clone();
+                let action = self
+                    .plugin_page
+                    .ui(ui, &ctx, backend.as_deref(), &version);
+                if matches!(action, plugins::PluginAction::RestartBackend) {
+                    self.reconnect(&ctx);
+                    self.status = "重新啟動後端套用插件變更…".to_owned();
+                }
+            }
+            View::Files => {
+                if self.file_browser.is_none() {
+                    self.file_browser = Some(files::FileBrowser::new(PathBuf::from(
+                        self.workspace(),
+                    )));
+                }
+                if let Some(browser) = &mut self.file_browser {
+                    browser.ui(ui, &ctx);
+                }
+            }
+            View::Terminal => {
+                let cwd = PathBuf::from(self.workspace());
+                self.terminal.ensure_started(&cwd, &ctx);
+                self.terminal.ui(ui, &ctx);
+            }
+        });
+
+        // ---- permission modal (real backend request) ----
+        if let Some(prompt) = &self.permission {
+            let mut answer: Option<Option<String>> = None;
+            egui::Window::new("後端請求許可")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(format!("工具呼叫：{}", prompt.tool_title));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        for (option_id, name) in &prompt.options {
+                            if ui.button(name).clicked() {
+                                answer = Some(Some(option_id.clone()));
+                            }
+                        }
+                        if ui.button("取消").clicked() {
+                            answer = Some(None);
+                        }
+                    });
+                });
+            if let Some(answer) = answer {
+                if let (Some(client), Some(prompt)) = (&self.client, self.permission.take()) {
+                    client.respond_permission(&prompt.request_id, answer.as_deref());
+                }
+            }
+        }
+
+        if self.prompt_in_flight.is_some() || !self.backend_ready && !self.backend_missing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+}
+
+impl App {
+    fn chat_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.backend_missing {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                ui.heading("找不到 DeepSeek Harness 後端");
+                ui.label("這個介面需要官方 Harness 後端（dsh）才能運作，不會假裝連上。");
+                ui.add_space(10.0);
+                if ui.button("前往下載官方 DeepSeek Harness").clicked() {
+                    open_url(INSTALL_URL);
+                }
+                if ui.button("重新偵測").clicked() {
+                    self.reconnect(ctx);
+                }
                 ui.label(
                     egui::RichText::new(
-                        "key 以明文存在設定檔裡，當密碼看待；也可以改用環境變數 DEEPSEEK_API_KEY。",
+                        "裝好後重開本程式，或到設定頁手動指定 dsh 路徑。",
                     )
                     .small()
                     .weak(),
                 );
-            }
-        });
+            });
+            return;
+        }
 
-        egui::Panel::bottom("input_bar").show(ui, |ui| {
+        // Composer pinned to the bottom, Codex-style rounded box.
+        egui::Panel::bottom("composer").show(ui, |ui| {
+            let width = ui.available_width().min(820.0);
             ui.horizontal(|ui| {
-                let edit = egui::TextEdit::multiline(&mut self.input)
-                    .hint_text("輸入訊息，Enter 送出，Shift+Enter 換行")
-                    .desired_rows(3)
-                    .desired_width(ui.available_width() - 110.0);
-                let response = ui.add(edit);
-
-                let enter_send = response.has_focus()
-                    && ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                    });
-
+                let margin = (ui.available_width() - width) / 2.0;
+                ui.add_space(margin.max(0.0));
                 ui.vertical(|ui| {
-                    if self.is_streaming() {
-                        if ui.button("停止").clicked() {
-                            self.cancel.store(true, Ordering::Relaxed);
-                        }
-                    } else if ui.button("送出").clicked() || enter_send {
-                        self.send(&ctx);
-                    }
+                    ui.set_width(width);
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(16.0)
+                        .inner_margin(10.0)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .show(ui, |ui| {
+                            if !self.attachments.is_empty() {
+                                let mut remove: Option<usize> = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, att) in self.attachments.iter().enumerate() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                if att.is_image { "🖼" } else { "📄" },
+                                                att.name
+                                            ))
+                                            .small(),
+                                        );
+                                        if ui.small_button("✕").clicked() {
+                                            remove = Some(i);
+                                        }
+                                    }
+                                });
+                                if let Some(i) = remove {
+                                    self.attachments.remove(i);
+                                }
+                            }
+
+                            let edit = egui::TextEdit::multiline(&mut self.input)
+                                .hint_text("問點什麼…（Enter 送出，Shift+Enter 換行）")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .frame(egui::Frame::NONE);
+                            let response = ui.add(edit);
+                            let enter_send = response.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                });
+
+                            ui.horizontal(|ui| {
+                                if ui.button("＋").on_hover_text("加入檔案").clicked() {
+                                    self.pick_files(ctx);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if self.prompt_in_flight.is_some() {
+                                            if ui.button("■ 停止").clicked() {
+                                                if let (Some(client), Some(sid)) =
+                                                    (&self.client, &self.current_session)
+                                                {
+                                                    client.cancel(sid);
+                                                }
+                                            }
+                                        } else {
+                                            let can_send = self.backend_ready
+                                                && self.current_session.is_some();
+                                            if ui
+                                                .add_enabled(can_send, egui::Button::new("↑"))
+                                                .on_hover_text("送出")
+                                                .clicked()
+                                                || (enter_send && can_send)
+                                            {
+                                                self.send_prompt();
+                                            }
+                                        }
+                                        self.model_picker(ui);
+                                    },
+                                );
+                            });
+                        });
                 });
             });
         });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.messages.is_empty() {
-                        ui.label(
-                            egui::RichText::new(
-                                "還沒有訊息。填好 API key，在下面打字就可以開始聊。",
-                            )
-                            .weak(),
-                        );
-                    }
-                    for (i, msg) in self.messages.iter().enumerate() {
-                        let (name, color) = match msg.role {
-                            Role::User => ("你", egui::Color32::from_rgb(130, 200, 255)),
-                            Role::Assistant => {
-                                ("DeepSeek", egui::Color32::from_rgb(150, 230, 170))
-                            }
-                            Role::Error => ("錯誤", egui::Color32::from_rgb(255, 130, 130)),
-                        };
-                        ui.label(egui::RichText::new(name).strong().color(color));
-                        if !msg.reasoning.is_empty() {
-                            egui::CollapsingHeader::new("思考過程")
-                                .id_salt(("reasoning", i))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&msg.reasoning).small().weak(),
-                                    );
-                                });
+        // Messages, centered column.
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let width = ui.available_width().min(820.0);
+                let margin = (ui.available_width() - width) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(margin.max(0.0));
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        if self.messages.is_empty() {
+                            ui.add_space(80.0);
+                            ui.vertical_centered(|ui| {
+                                ui.heading("有什麼可以幫忙的？");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "訊息會送到本機的 DeepSeek Harness 後端執行。",
+                                    )
+                                    .weak(),
+                                );
+                            });
                         }
-                        if msg.content.is_empty() && self.is_streaming() {
-                            ui.label(egui::RichText::new("…").weak());
-                        } else {
-                            ui.add(
-                                egui::Label::new(&msg.content)
-                                    .selectable(true)
-                                    .wrap(),
+                        let start = self
+                            .messages
+                            .len()
+                            .saturating_sub(MAX_RENDERED_MESSAGES);
+                        if start > 0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "（只顯示最近 {MAX_RENDERED_MESSAGES} 則，完整紀錄在後端）"
+                                ))
+                                .small()
+                                .weak(),
                             );
                         }
-                        ui.add_space(10.0);
-                    }
+                        for (i, msg) in self.messages.iter().enumerate().skip(start) {
+                            self.message_ui(ui, i, msg);
+                            ui.add_space(12.0);
+                        }
+                        if self.prompt_in_flight.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("工作中…").weak());
+                            });
+                        }
+                    });
                 });
-        });
+            });
+    }
 
-        if self.is_streaming() {
-            // Keep polling the channel even if no repaint is requested.
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    fn message_ui(&self, ui: &mut egui::Ui, index: usize, msg: &Message) {
+        match msg.kind {
+            MsgKind::User => {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    egui::Frame::new()
+                        .fill(ui.visuals().widgets.inactive.bg_fill)
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(560.0);
+                            ui.add(egui::Label::new(&msg.text).selectable(true).wrap());
+                        });
+                });
+            }
+            MsgKind::Assistant => {
+                if !msg.reasoning.is_empty() {
+                    egui::CollapsingHeader::new("思考過程")
+                        .id_salt(("reasoning", index))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(&msg.reasoning).small().weak());
+                        });
+                }
+                if !msg.text.is_empty() {
+                    ui.add(egui::Label::new(&msg.text).selectable(true).wrap());
+                }
+            }
+            MsgKind::Tool => {
+                let icon = match msg.tool_status.as_str() {
+                    "completed" => "✓",
+                    "failed" => "✕",
+                    _ => "…",
+                };
+                ui.label(
+                    egui::RichText::new(format!("🔧 {} {icon}", msg.text))
+                        .small()
+                        .weak(),
+                );
+            }
+            MsgKind::Error => {
+                ui.label(
+                    egui::RichText::new(&msg.text)
+                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                );
+            }
+            MsgKind::System => {
+                ui.label(egui::RichText::new(&msg.text).small().weak().italics());
+            }
         }
     }
+
+    /// Model + reasoning selectors next to the send button. The list comes
+    /// from the backend's session configOptions; picking one sends a real
+    /// session/set_config_option and the label only changes when the
+    /// backend confirms.
+    fn model_picker(&mut self, ui: &mut egui::Ui) {
+        let options = self.current_options();
+        if options.models.is_empty() {
+            ui.label(egui::RichText::new("模型載入中…").small().weak());
+            return;
+        }
+        let label = if self.switching_model {
+            "切換中…".to_owned()
+        } else {
+            format!("{} ▾", options.current_model_name)
+        };
+        let mut pick: Option<String> = None;
+        ui.menu_button(label, |ui| {
+            let mut last_group = String::new();
+            for choice in &options.models {
+                if choice.group != last_group {
+                    if !choice.group.is_empty() {
+                        ui.label(egui::RichText::new(&choice.group).small().weak());
+                    }
+                    last_group = choice.group.clone();
+                }
+                let selected = choice.value == options.current_model_value;
+                if ui.selectable_label(selected, &choice.name).clicked() {
+                    pick = Some(choice.value.clone());
+                    ui.close();
+                }
+            }
+        });
+        if let Some(value) = pick {
+            if value != options.current_model_value {
+                if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
+                    self.switching_model = true;
+                    self.status = "向後端切換模型…".to_owned();
+                    client.set_config_option(sid, "model", &value, self.backend_tx.clone());
+                }
+            }
+        }
+
+        if !options.efforts.is_empty() {
+            let mut pick_effort: Option<String> = None;
+            ui.menu_button(format!("{} ▾", options.current_effort_name), |ui| {
+                ui.label(egui::RichText::new("思考強度").small().weak());
+                for choice in &options.efforts {
+                    let selected = choice.value == options.current_effort_value;
+                    if ui.selectable_label(selected, &choice.name).clicked() {
+                        pick_effort = Some(choice.value.clone());
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(value) = pick_effort {
+                if value != options.current_effort_value {
+                    if let (Some(client), Some(sid)) = (&self.client, &self.current_session) {
+                        self.switching_model = true;
+                        client.set_config_option(
+                            sid,
+                            "reasoning_effort",
+                            &value,
+                            self.backend_tx.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_max_width(760.0);
+            ui.heading("設定");
+            ui.add_space(8.0);
+
+            ui.label(egui::RichText::new("後端").strong());
+            ui.label(match &self.backend_path {
+                Some(p) => format!("偵測到：{}", p.display()),
+                None => "未偵測到 DeepSeek Harness 後端".to_owned(),
+            });
+            ui.label(format!("狀態：{}", self.status));
+            if !self.backend_version.is_empty() {
+                ui.label(format!("後端版本：dsh {}", self.backend_version));
+            }
+            ui.horizontal(|ui| {
+                ui.label("手動指定 dsh 路徑");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.backend_override)
+                        .hint_text("留空 = 自動偵測")
+                        .desired_width(420.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui.button("儲存並重新連接").clicked() {
+                    self.config.save();
+                    self.reconnect(ctx);
+                }
+                if ui.button("下載官方 DeepSeek Harness").clicked() {
+                    open_url(INSTALL_URL);
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "後端以 dsh --profile acp 啟動；模型、provider 與 API key 在官方 Harness 裡設定，這裡讀到的就是後端已啟用的清單。",
+                )
+                .small()
+                .weak(),
+            );
+
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new("工作區").strong());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.workspace)
+                        .hint_text("留空 = 使用者家目錄")
+                        .desired_width(420.0),
+                );
+                if ui.button("選擇資料夾").clicked() {
+                    self.pick_workspace(ctx);
+                }
+                if ui.button("儲存").clicked() {
+                    self.config.save();
+                    self.settings_status = "已儲存".to_owned();
+                }
+            });
+            ui.label(&self.settings_status);
+
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new("關於").strong());
+            ui.label(format!(
+                "DeepSeek Harness (Rust) v{} — egui 原生介面 + ACP 後端，無 webview。",
+                env!("CARGO_PKG_VERSION")
+            ));
+
+            if !self.log_lines.is_empty() {
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new("後端日誌").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.log_lines {
+                            ui.label(egui::RichText::new(line).small().monospace());
+                        }
+                    });
+            }
+        });
+    }
+}
+
+/// Microsoft JhengHei first (memory-mapped, not copied into RAM), then the
+/// bundled defaults, then the system font provider as final fallback.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates: Vec<PathBuf> = {
+        #[allow(unused_mut)]
+        let mut v = Vec::new();
+        #[cfg(windows)]
+        {
+            let windir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            for name in ["msjh.ttc", "msjhbd.ttc", "msjhl.ttc"] {
+                v.push(windir.join("Fonts").join(name));
+            }
+        }
+        v
+    };
+    for path in candidates {
+        if let Ok(file) = std::fs::File::open(&path) {
+            // SAFETY: system font file, read-only mapping; we never write it.
+            if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                fonts.font_data.insert(
+                    "msjh".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_blob(std::sync::Arc::new(mmap), 0)),
+                );
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "msjh".to_owned());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push("msjh".to_owned());
+                break;
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 680.0])
-            .with_min_inner_size([480.0, 360.0])
-            .with_title("DeepSeek Harness (Rust)"),
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([640.0, 440.0])
+            .with_title("DeepSeek Harness"),
+        // Lean rendering pipeline: OpenGL, no MSAA, no depth/stencil buffers
+        // (egui doesn't need them; they only cost GPU memory).
+        renderer: eframe::Renderer::Glow,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
     eframe::run_native(
-        "DeepSeek Harness (Rust)",
+        "DeepSeek Harness",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            install_fonts(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }

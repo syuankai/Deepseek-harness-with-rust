@@ -1,31 +1,37 @@
 [package]
 name = "deepseek-harness-rust"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "A tiny native DeepSeek chat desktop app written in Rust (no webview, no Electron)"
+description = "A tiny native DeepSeek Harness desktop frontend in Rust: egui UI talking ACP to the real dsh backend, no webview"
 license = "MIT"
 
 [dependencies]
 # Native immediate-mode UI. No webview / no browser engine:
 # - glow  = OpenGL renderer (much lighter than wgpu)
-# - system_fonts = CJK fallback via DirectWrite on Windows, font files are
-#   memory-mapped on demand instead of bundled or fully loaded
+# - system_fonts = font fallback via DirectWrite on Windows, memory-mapped
+#   on demand; Microsoft JhengHei is loaded first (also memory-mapped)
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
     "clipboard",
     "system_fonts",
 ] }
-# Blocking HTTP client. native-tls uses Schannel on Windows (system TLS),
-# so there is no bundled TLS stack to build or ship.
-ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Fetching the plugin-market index (only when the market page opens).
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# Native file picker for the composer's + button (runs on a worker thread).
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+# Image attachments are sent to the backend as ACP image content (base64).
+base64 = "0.23"
+# Memory-map the system JhengHei font instead of reading ~20 MB into RAM.
+memmap2 = "0.9"
 
 # Only so the same source also builds/checks on a Linux dev machine.
 # The Windows build does not pull any of this in.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [profile.release]
 opt-level = 3

@@ -1,78 +1,82 @@
-//! Tiny JSON config: API key, base URL, model.
+//! Local app state: settings + conversation index.
 //!
-//! Stored at %APPDATA%\DeepseekHarnessRust\config.json on Windows
-//! (~/.config/deepseek-harness-rust/config.json elsewhere).
-//! The API key is stored in plain text — this is a personal tool,
-//! treat that file like a password. Setting the DEEPSEEK_API_KEY
-//! environment variable overrides the saved key and nothing is written.
+//! The harness backend owns the real sessions (persisted under ~/.dsh);
+//! we only remember display titles and which workspace each session used,
+//! in %APPDATA%\DeepseekHarnessRust\config.json.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
-pub const DEFAULT_MODEL: &str = "deepseek-flash";
-pub const MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
-
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
-    pub api_key: String,
-    pub base_url: String,
-    pub model: String,
+    /// Manual backend path override (empty = auto-detect).
+    #[serde(default)]
+    pub backend_override: String,
+    /// Workspace folder new sessions start in (empty = user home).
+    #[serde(default)]
+    pub workspace: String,
+    /// Sidebar open/closed, remembered across launches.
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    /// Local conversation index, newest first.
+    #[serde(default)]
+    pub conversations: Vec<ConversationMeta>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            base_url: DEFAULT_BASE_URL.to_owned(),
-            model: DEFAULT_MODEL.to_owned(),
-        }
-    }
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ConversationMeta {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
 }
 
 fn config_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-
-    base.map(|b| {
-        #[cfg(windows)]
-        let dir = b.join("DeepseekHarnessRust");
-        #[cfg(not(windows))]
-        let dir = b.join("deepseek-harness-rust");
-        dir.join("config.json")
-    })
+    crate::detect::app_data_dir().map(|d| d.join("config.json"))
 }
 
 impl Config {
     pub fn load() -> Self {
-        let mut cfg = config_path()
+        config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
-            .unwrap_or_default();
-        if cfg.base_url.trim().is_empty() {
-            cfg.base_url = DEFAULT_BASE_URL.to_owned();
-        }
-        if cfg.model.trim().is_empty() {
-            cfg.model = DEFAULT_MODEL.to_owned();
-        }
-        if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
-            if !key.trim().is_empty() {
-                cfg.api_key = key.trim().to_owned();
-            }
-        }
-        cfg
+            .unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let path = config_path().ok_or("找不到設定檔目錄")?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    pub fn save(&self) {
+        if let Some(path) = config_path() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(text) = serde_json::to_string_pretty(self) {
+                let _ = std::fs::write(path, text);
+            }
         }
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())
+    }
+
+    /// Insert or update a conversation, keeping newest first. Caps the
+    /// index so a long-lived install doesn't grow it without bound.
+    pub fn remember_conversation(&mut self, session_id: &str, title: &str, cwd: &str) {
+        self.conversations.retain(|c| c.session_id != session_id);
+        self.conversations.insert(
+            0,
+            ConversationMeta {
+                session_id: session_id.to_owned(),
+                title: title.to_owned(),
+                cwd: cwd.to_owned(),
+            },
+        );
+        self.conversations.truncate(200);
+        self.save();
+    }
+
+    pub fn title_for(&self, session_id: &str) -> Option<&str> {
+        self.conversations
+            .iter()
+            .find(|c| c.session_id == session_id)
+            .map(|c| c.title.as_str())
     }
 }
